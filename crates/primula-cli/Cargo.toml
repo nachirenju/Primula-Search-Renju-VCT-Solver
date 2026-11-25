@@ -1,0 +1,15 @@
+[package]
+name = "primula-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Command-line interface for the Primula Renju search engine"
+
+[[bin]]
+name = "vct"
+path = "src/main.rs"
+
+[dependencies]
+primula-engine = { path = "../primula-engine" }
+serde_json = "1"

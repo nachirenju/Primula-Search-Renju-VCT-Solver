@@ -1,0 +1,10 @@
+[package]
+name = "primula-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Primula Renju VCT and VCF search engine"
+
+[dependencies]
+renju-core.workspace = true

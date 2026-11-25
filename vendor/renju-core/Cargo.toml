@@ -1,0 +1,13 @@
+[package]
+name = "renju-core"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+license = "MIT"
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
