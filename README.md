@@ -24,3 +24,9 @@ vct solve --cells position.json --side white --time 5
 - `--cells` は左上から行順に並べた225要素の JSON 配列を読み込みます。空点は `0`、黒は `1`、白は `2` です。`--side black|white` で手番を指定します。攻め側は既定で手番の色になり、`--attacker black|white` で変更できます。
 
 標準出力に JSON を1件返します。探索結果は `status` を参照してください。`solve` で詰みが検証済みなら `proven` と主手順 `line`、`vcf` で四追いが見つかれば `found` と `moves`、`finish` が返ります。終了コードが非ゼロの場合は標準エラーを参照してください。
+
+## 依存関係と探索コード
+
+- ビルドには Rust と Cargo が必要です。CLI は JSON の入出力に `serde_json` を使います。間接依存も含めて Cargo が取得します。
+- VCT は同梱の `primula-engine` で計算します。`vct solve` は [`solve_vct`](crates/primula-engine/src/lib.rs) を呼び、[`dfpn.rs`](crates/primula-engine/src/dfpn.rs) が探索を、[`verify.rs`](crates/primula-engine/src/verify.rs) が証明の検証を担当します。
+- 盤面と禁手の判定は、同梱の [`renju-core`](vendor/renju-core) が担当します。
