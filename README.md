@@ -25,6 +25,8 @@ vct solve --cells position.json --side white --time 5
 
 標準出力に JSON を1件返します。探索結果は `status` を参照してください。`solve` で詰みが検証済みなら `proven` と主手順 `line`、`vcf` で四追いが見つかれば `found` と `moves`、`finish` が返ります。終了コードが非ゼロの場合は標準エラーを参照してください。
 
+余詰めと受け探索は同梱エンジンの Rust API で利用できます。余詰めは [`alternatives::find_alternatives` / `along_line`](crates/primula-engine/src/alternatives.rs)、受け探索は [`defence::search`](crates/primula-engine/src/defence.rs) です。CLI のサブコマンドは `solve` と `vcf` の2つです。
+
 ## 依存関係と探索コード
 
 - ビルドには Rust と Cargo が必要です。CLI は JSON の入出力に `serde_json` を使います。間接依存も含めて Cargo が取得します。
