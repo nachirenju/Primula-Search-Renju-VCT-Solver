@@ -1,6 +1,6 @@
 # Primula Search
 
-連珠15路盤の VCT（詰み）と VCF（四追い）を探索する [MIT ライセンス](LICENSE)の CLI です。連珠ルールの判定には [renjudevkit](https://github.com/nachirenju/renjudevkit) の `renju-core` を同梱しています。
+連珠15路盤の VCT（詰み）と VCF（四追い）を探索する [MIT ライセンス](LICENSE)の CLI です。連珠ルールの判定には [Renjudevkits](https://github.com/nachirenju/Renjudevkits) の `renju-core` を同梱しています。
 
 ## ビルド
 
