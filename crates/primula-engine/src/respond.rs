@@ -157,6 +157,15 @@ pub fn respond(
         let five = Coord::from_index(stops[0]).ok();
         return done(RespondStatus::MissedBlock, five, None, None, String::new());
     }
+    // 受け側の活四(五の点が2つ)は片方しか止められない: 止めても残りの点で受け側が五
+    if !stops.is_empty() {
+        b.play(m.index(), a);
+        let left = five_points_all(&b, d);
+        b.undo();
+        if let Some(&i) = left.first() {
+            return done(RespondStatus::MissedBlock, Coord::from_index(i).ok(), None, None, String::new());
+        }
+    }
     let forced = !stops.is_empty();
     let kind = crate::classify(&here, attacker, m);
     if kind.is_none() && !forced {
@@ -176,6 +185,25 @@ pub fn respond(
             .or_else(|| (0..225).find(|&i| b.is_empty(i) && ok(i)).and_then(|i| Coord::from_index(i).ok()));
         // 四への止めは解答手順どおりでも即答する(考えたふりをしない)
         return done(RespondStatus::Forced, reply, kind, None, String::new());
+    }
+    // 攻め側が四を打たないうちに受け側に四追いの勝ち(活三から四・四三など)があれば、受け側がそれを打つ。
+    // 三やミセより四が先なので、攻めの脅しを止めるより優先する(以後も同じ判定で四追いを続ける)
+    {
+        let mut v = Vcf::with_table(16);
+        v.set_limits(Instant::now() + Duration::from_millis(300), cancel.clone());
+        let won = v.search(&mut b, d, 100_000);
+        if let crate::vcf::VcfResult::Found(line) = won {
+            let after = Position::new(b.to_core(), attacker.other(), RuleSpec::Renju, PlayContext::FreePlay);
+            let first = line
+                .relevant_points()
+                .into_iter()
+                .find(|&i| Coord::from_index(i).is_ok_and(|c| after.inspect(c).is_ok()))
+                .and_then(|i| Coord::from_index(i).ok());
+            if let Some(reply) = first {
+                b.undo();
+                return done(RespondStatus::Refuted, Some(reply), kind, None, "受け側の四追い".into());
+            }
+        }
     }
     b.undo();
     // 解答手順どおりのときの受け: 登録した手順の受けを使う。
@@ -412,6 +440,19 @@ mod tests {
         // 最後の五
         let x = respond(&pos, Stone::Black, &sol, &sol, &ro, no());
         assert_eq!(x.status, RespondStatus::Five);
+    }
+
+    /// 受け側に活三があり、攻め側が四を打たない(三を打つ)なら、受け側は四にして勝ちに行く。
+    #[test]
+    fn defender_makes_four_from_its_open_three() {
+        let pos = pos_of(&["H8", "C12", "I8", "D12", "A1", "E12"]);
+        let no = || Arc::new(AtomicBool::new(false));
+        let ro = RespondOptions { min_think: Duration::ZERO, ..Default::default() };
+        let three = Coord::parse_label("J8").unwrap();
+        let x = respond(&pos, Stone::Black, &[], &[three], &ro, no());
+        assert_eq!(x.status, RespondStatus::Refuted);
+        let r = x.reply.map(|c| c.label());
+        assert!(matches!(r.as_deref(), Some("B12") | Some("F12")), "{r:?}");
     }
 }
 
