@@ -5,12 +5,14 @@ pub mod bitpat;
 pub mod board;
 pub mod dfpn;
 pub mod defence;
+pub mod defopt;
 pub mod fasthash;
 pub mod forbidden;
 pub mod geom;
 pub mod minimize;
 pub mod pattern;
 pub mod proof;
+pub mod respond;
 pub use renju_core;
 pub mod threat;
 pub mod tss;
@@ -20,7 +22,9 @@ pub mod verify;
 
 pub use board::{Board, Color};
 pub use dfpn::{Guide, GuideRef, Heuristic, SearchObserver, SolveOptions, Stats};
-pub use alternatives::{along_line, find_alternatives, AltFound, AltOptions, AltStep, AltSummary};
+pub use alternatives::{
+    along_line, along_line_limit, find_alternatives, AltFound, AltOptions, AltStep, AltSummary,
+};
 pub use minimize::{minimize, MinimizeInfo, MinimizeOptions};
 pub use proof::{AndProof, OrProof, ProofTree};
 pub use threat::ThreatKind;
@@ -135,8 +139,19 @@ pub fn solve_vct(
     opt: &SolveOptions,
     cancel: Arc<AtomicBool>,
 ) -> VctResult {
+    let prune = opt.prune || std::env::var_os("VCT_PRUNE").is_some();
+    solve_vct_with_prune(pos, attacker, opt, prune, cancel)
+}
+
+fn solve_vct_with_prune(
+    pos: &Position,
+    attacker: Stone,
+    opt: &SolveOptions,
+    prune: bool,
+    cancel: Arc<AtomicBool>,
+) -> VctResult {
     let mut b = Board::from_core(pos.board());
-    let mut s = dfpn::Solver::new(attacker.into(), opt.clone(), cancel.clone());
+    let mut s = dfpn::Solver::new_with_prune(attacker.into(), opt.clone(), prune, cancel.clone());
     let started = Instant::now();
     let outcome = s.solve(&mut b);
     let mut res = VctResult {
@@ -228,7 +243,11 @@ pub(crate) fn main_line_at(
     board: &renju_core::Board, proof: &OrProof, a: Stone,
     continuations: Option<&verify::Continuations>,
 ) -> Vec<(Coord, Stone, Option<ThreatKind>)> {
-    main_line_impl(proof, a, Some(Board::from_core(board)), continuations)
+    let start = Board::from_core(board);
+    let mut line = main_line_impl(proof, a, Some(start.clone()), continuations);
+    // 黒が禁手で四を止める手(四四の止め点の選び方)を直す
+    defence::fix_forbidden_blocks(&start, a, &mut line);
+    line
 }
 
 fn main_line_impl(
@@ -257,8 +276,9 @@ fn main_line_impl(
                     AndProof::Replies(v) => {
                         let Some((dd, sub)) = v.iter().max_by_key(|(_, o)| o.depth()) else {
                             if let Some(b) = &mut board {
-                                let found = continuations
-                                    .and_then(|lines| lines.get(b.cells()).cloned())
+                                // どの受けも VCF で負ける: いちばん粘る受け(VCF の筋を止める点を優先)
+                                let found = defence::best_resistance(b, a, std::time::Duration::from_millis(1500))
+                                    .or_else(|| continuations.and_then(|lines| lines.get(b.cells()).cloned()))
                                     .or_else(|| defence::implicit_reply(b, a));
                                 if let Some((reply, line)) = found {
                                     out.push((reply, d, None));
@@ -315,6 +335,34 @@ fn main_line_continues_through_implicit_defence_to_five() {
         assert_eq!(game.play(coord).unwrap(), MoveEffect::Continue);
     }
     assert_eq!(game.play(line[2].0).unwrap(), MoveEffect::Win { winner: Stone::Black });
+}
+
+/// 時間を区切った VCF。見つかったら残り時間で攻め側の手数が最も少ない VCF を探し直す(見つからなければ最初の VCF)。
+/// 返り値は (結果, 手順(攻め・受けの交互、最後は五))。
+pub fn solve_vcf_timed(
+    pos: &Position,
+    attacker: Stone,
+    deadline: std::time::Instant,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (vcf::VcfResult, Vec<(Coord, Stone, Option<ThreatKind>)>) {
+    let mut b = Board::from_core(pos.board());
+    let mut v = vcf::Vcf::with_table(20);
+    v.set_limits(deadline, cancel.clone());
+    let r = v.search(&mut b, attacker.into(), u64::MAX);
+    let mut best = match &r {
+        vcf::VcfResult::Found(l) => l.clone(),
+        _ => return (r, vec![]),
+    };
+    let mut s = vcf::Vcf::with_table(16);
+    s.set_limits(deadline, cancel);
+    if let vcf::VcfResult::Found(l) = s.shortest(&mut b, attacker.into(), u64::MAX, best.attacker_moves()) {
+        if l.attacker_moves() < best.attacker_moves() {
+            best = l;
+        }
+    }
+    let mut out = Vec::new();
+    append_vcf(&mut out, &best, attacker);
+    (vcf::VcfResult::Found(best), out)
 }
 
 fn push_finish(out: &mut Vec<(Coord, Stone, Option<ThreatKind>)>, f: &Finish, a: Stone) {
@@ -583,13 +631,38 @@ pub fn solve_vct_portfolio(
             let (base, stop, finish, on_stage1, running) =
                 (&base, &stop, &finish, &on_stage1, &running);
             sc.spawn(move || {
+                let use_prune = base.prune || std::env::var_os("VCT_PRUNE").is_some();
                 match st {
-                    Strategy::Proof => finish(solve_vct(pos, attacker, base, stop.clone()), st),
+                    Strategy::Proof => {
+                        let r = solve_vct_with_prune(pos, attacker, base, use_prune, stop.clone());
+                        // 枝刈りON(opt.prune または VCT_PRUNE=1)の NotFound は見落としの可能性があるため、
+                        // 残り時間で確実に非枝刈り(prune=false)へフォールバックする
+                        if use_prune
+                            && r.status == VctStatus::NotFound
+                            && !stop.load(Ordering::Relaxed)
+                        {
+                            let left = base.time_limit.saturating_sub(t0.elapsed());
+                            if !left.is_zero() {
+                                let fb = SolveOptions {
+                                    prune: false,
+                                    time_limit: left,
+                                    ..base.clone()
+                                };
+                                finish(
+                                    solve_vct_with_prune(pos, attacker, &fb, false, stop.clone()),
+                                    st,
+                                );
+                            } else {
+                                finish(r, st);
+                            }
+                        } else {
+                            finish(r, st);
+                        }
+                    }
                     Strategy::Deep => {
-                        // 深読みは証明を見つける担当なので、四ノビをすべて後回しにする
-                        // (普通の受けの証明を四ノビの後へ引き継げる)。
+                        // 深読みは証明を見つける担当なので、四ノビをすべて後回しにし、
+                        // Proof(浅い cap=6〜, defer_all_fours=false)と cap=14 以降も方針を分離する。
                         // 枝刈り ON 時は第1段の強枝刈りでヒント手順を拾ってから証明へ渡す(Proof 担当はヒントなしで並走)。
-                        let use_prune = base.prune || std::env::var_os("VCT_PRUNE").is_some();
                         let hint_info = if use_prune {
                             prune_hint_probe(pos, attacker, base, stop.clone())
                         } else {
@@ -597,8 +670,8 @@ pub fn solve_vct_portfolio(
                         };
                         let o = match hint_info {
                             Some((hints, _)) => SolveOptions {
-                                start_cap: base.start_cap,
-                                defer_all_fours: false,
+                                start_cap: Some(deep_cap),
+                                defer_all_fours: true,
                                 hint_moves: Some(hints),
                                 time_limit: base.time_limit.saturating_sub(t0.elapsed()),
                                 ..base.clone()
@@ -610,7 +683,32 @@ pub fn solve_vct_portfolio(
                                 ..base.clone()
                             },
                         };
-                        finish(solve_vct(pos, attacker, &o, stop.clone()), st)
+                        let r = solve_vct_with_prune(pos, attacker, &o, use_prune, stop.clone());
+                        // 枝刈りONの NotFound は真の不詰ではないため、残り時間で確実に非枝刈りへフォールバック
+                        if use_prune
+                            && r.status == VctStatus::NotFound
+                            && !stop.load(Ordering::Relaxed)
+                        {
+                            let left = base.time_limit.saturating_sub(t0.elapsed());
+                            if !left.is_zero() {
+                                let fb = SolveOptions {
+                                    prune: false,
+                                    start_cap: Some(deep_cap),
+                                    defer_all_fours: true,
+                                    hint_moves: None,
+                                    time_limit: left,
+                                    ..base.clone()
+                                };
+                                finish(
+                                    solve_vct_with_prune(pos, attacker, &fb, false, stop.clone()),
+                                    st,
+                                );
+                            } else {
+                                finish(r, st);
+                            }
+                        } else {
+                            finish(r, st);
+                        }
                     }
                     Strategy::Tss => {
                         let mut b = Board::from_core(pos.board());

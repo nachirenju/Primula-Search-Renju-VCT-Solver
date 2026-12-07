@@ -73,6 +73,47 @@ impl OrProof {
         }
     }
 
+    /// 詰め連珠の手数(受けが最も粘ったとき): 攻め側の手を1手ずつ数え、最後の四追い(VCF)はまとめて1手。
+    /// 四だけでつながる部分(止められない四で終わる、または四のあとが四追いだけ)も四追いとして1手。
+    pub fn puzzle_depth(&self) -> usize {
+        self.puzzle(&mut FastMap::default()).0
+    }
+
+    /// (手数, 四追いだけか)
+    fn puzzle(&self, memo: &mut FastMap<usize, (usize, bool)>) -> (usize, bool) {
+        match self {
+            OrProof::Vcf(_) => (1, true),
+            OrProof::Move { kind, replies, .. } => {
+                let four = *kind == ThreatKind::Four;
+                let (child, all_vcf) = match replies {
+                    AndProof::Win(_) => (0, true),
+                    AndProof::Replies(v) if v.is_empty() => (1, true), // どの受けも四追いで負ける
+                    AndProof::Replies(v) => {
+                        let key = Arc::as_ptr(v) as *const () as usize;
+                        if let Some(&r) = memo.get(&key) {
+                            r
+                        } else {
+                            let mut depth = 0;
+                            let mut all = true;
+                            for (_, p) in v.iter() {
+                                let (d, pure) = p.puzzle(memo);
+                                depth = depth.max(d);
+                                all &= pure;
+                            }
+                            memo.insert(key, (depth, all));
+                            (depth, all)
+                        }
+                    }
+                };
+                if four && all_vcf {
+                    (1, true)
+                } else {
+                    (child + 1, false)
+                }
+            }
+        }
+    }
+
     /// 攻め側の最大手数(VCF を含む)。
     pub fn depth(&self) -> usize {
         self.measure(&mut FastMap::default(), false)

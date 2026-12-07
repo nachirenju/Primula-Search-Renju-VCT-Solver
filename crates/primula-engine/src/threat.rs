@@ -2,9 +2,9 @@
 //!
 //! 脅し = 四、またはパスを仮定すると攻め側にVCFがある手。ラベルは表示と初期値用。
 
-use crate::board::{Board, Color};
+use crate::board::{bits_iter, Board, Color};
 use crate::geom::{geom, xy, CELLS, NO_LINE};
-use crate::pattern::{flags4, FOUR, THREE};
+use crate::pattern::{flags4, FOUR, STRAIGHT_FOUR, THREE};
 use crate::vcf::{Finish, Vcf, VcfLine, VcfResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -110,10 +110,18 @@ pub(crate) fn classify_with(
     hint: Option<&VcfLine>,
     on_found: impl FnOnce(&mut Board, &VcfLine),
 ) -> Classified {
-    if flags4(b, m, att).iter().any(|&f| f & FOUR != 0) {
+    let flags = flags4(b, m, att);
+    if flags.iter().any(|&f| f & FOUR != 0) {
         return Classified::Threat(ThreatKind::Four, None);
     }
     b.play(m, att);
+    if flags.iter().any(|&f| f & THREE != 0) {
+        if let Some(line) = open_three_line(b, m, att, flags, vcf) {
+            on_found(b, &line);
+            b.undo();
+            return Classified::Threat(ThreatKind::OpenThree, Some(line));
+        }
+    }
     let r = match hint {
         Some(h) if vcf.follow_line(b, att, h) => VcfResult::Found(h.clone()),
         _ => vcf.search_extra(b, att, budget, Some(m)),
@@ -129,5 +137,108 @@ pub(crate) fn classify_with(
         }
         VcfResult::NotFound => Classified::NotThreat,
         VcfResult::Unknown => Classified::Unknown,
+    }
+}
+
+/// 着手済みの m を含む三について、その方向の達四点だけを調べる。
+fn open_three_line(
+    b: &Board,
+    m: usize,
+    att: Color,
+    flags: [u8; 4],
+    vcf: &mut Vcf,
+) -> Option<VcfLine> {
+    if b.five_bits(att).iter().any(|&word| word != 0) {
+        return None;
+    }
+    let def_fives = b.five_bits(att.opp());
+    let mut def_fives = bits_iter(def_fives);
+    let forced = def_fives.next();
+    if def_fives.next().is_some() {
+        return None;
+    }
+
+    let g = geom();
+    for (d, flag) in flags.into_iter().enumerate() {
+        if flag & THREE == 0 {
+            continue;
+        }
+        let (line, pos) = g.line_of[m][d];
+        let (line, pos) = (line as usize, pos as usize);
+        let [black, white] = b.line_bits(line);
+        let own = if att == Color::Black { black } else { white };
+        let occupied = black | white;
+        for lo in pos.saturating_sub(3).max(1)..=pos.min(g.line_len[line] as usize - 5) {
+            let segment = 0xfu16 << lo;
+            let gap = segment & !occupied;
+            if (own & segment).count_ones() != 3 || gap == 0 {
+                continue;
+            }
+            let ends = (1u16 << (lo - 1)) | (1u16 << (lo + 4));
+            if occupied & ends != 0 {
+                continue;
+            }
+            if att == Color::Black
+                && ((lo >= 2 && own & (1u16 << (lo - 2)) != 0) || (own & (1u16 << (lo + 5)) != 0))
+            {
+                continue;
+            }
+            let vital = g.line_cells[line][gap.trailing_zeros() as usize] as usize;
+            if forced.is_some_and(|p| p != vital)
+                || flags4(b, vital, att)[d] & STRAIGHT_FOUR == 0
+                || (att == Color::Black && vcf.forbidden.is_forbidden(b, vital))
+            {
+                continue;
+            }
+            let mut stops = Vec::with_capacity(4);
+            b.five_points_if(vital, att, 0xf, &mut stops);
+            return Some(VcfLine {
+                moves: vec![vital],
+                finish: Finish::DoubleFour(stops),
+            });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::idx;
+
+    #[test]
+    fn open_three_is_classified_without_vcf_budget() {
+        for att in [Color::Black, Color::White] {
+            let mut b = Board::new();
+            b.play(idx(6, 7), att);
+            b.play(idx(9, 7), att);
+            let m = idx(7, 7);
+            let vital = idx(8, 7);
+            let mut vcf = Vcf::new();
+            let Classified::Threat(ThreatKind::OpenThree, Some(line)) =
+                classify(&mut b, att, m, &mut vcf, 0)
+            else {
+                panic!("the legal open three must be found before VCF search");
+            };
+            assert!(b.is_empty(m));
+            assert_eq!(line.moves, vec![vital]);
+            b.play(m, att);
+            assert!(vcf.follow_line(&mut b, att, &line));
+        }
+    }
+
+    #[test]
+    fn forbidden_straight_four_does_not_make_an_open_three() {
+        let mut b = Board::new();
+        for (x, y) in [(6, 7), (9, 7), (8, 5), (8, 6), (8, 8)] {
+            b.play(idx(x, y), Color::Black);
+        }
+        let m = idx(7, 7);
+        assert!(flags4(&b, m, Color::Black).iter().any(|&f| f & THREE != 0));
+        let mut vcf = Vcf::new();
+        assert!(matches!(
+            classify(&mut b, Color::Black, m, &mut vcf, 0),
+            Classified::Unknown
+        ));
     }
 }

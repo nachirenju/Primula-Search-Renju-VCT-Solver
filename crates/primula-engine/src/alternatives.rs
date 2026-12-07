@@ -245,6 +245,22 @@ pub fn along_line(
     on_step: impl Fn(&AltStep),
     on_progress: impl Fn(usize, Coord, &AltSummary) + Sync,
 ) -> Vec<AltStep> {
+    along_line_limit(pos, attacker, line, opt, per_step, None, cancel, on_step, on_progress)
+}
+
+/// `along_line` に攻め側手番の上限 `max_steps`(例: Some(2) なら初手と次の攻め手まで)を付けた版。
+#[allow(clippy::too_many_arguments)]
+pub fn along_line_limit(
+    pos: &Position,
+    attacker: Stone,
+    line: &[Coord],
+    opt: &SolveOptions,
+    per_step: &AltOptions,
+    max_steps: Option<usize>,
+    cancel: Arc<AtomicBool>,
+    on_step: impl Fn(&AltStep),
+    on_progress: impl Fn(usize, Coord, &AltSummary) + Sync,
+) -> Vec<AltStep> {
     let mut g = match Game::from_position(Position::new(
         pos.board().clone(),
         attacker,
@@ -257,6 +273,9 @@ pub fn along_line(
     let mut out = Vec::new();
     let mut i = 0;
     while i < line.len() && !cancel.load(Ordering::Relaxed) {
+        if max_steps.is_some_and(|lim| out.len() >= lim) {
+            break;
+        }
         let answer = line[i];
         let here = g.position().clone();
         let summary = find_alternatives(

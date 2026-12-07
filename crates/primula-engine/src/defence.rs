@@ -109,7 +109,7 @@ pub fn reply_weakens_last(
     }
 }
 
-fn before_vcf(proof: &OrProof, memo: &mut FastMap<usize, (bool, usize)>) -> (bool, usize) {
+pub(crate) fn before_vcf(proof: &OrProof, memo: &mut FastMap<usize, (bool, usize)>) -> (bool, usize) {
     let OrProof::Move { kind, replies, .. } = proof else {
         return (true, 0);
     };
@@ -131,6 +131,246 @@ fn before_vcf(proof: &OrProof, memo: &mut FastMap<usize, (bool, usize)>) -> (boo
     };
     let pure = *kind == ThreatKind::Four && children_pure;
     (pure, if pure { 0 } else { 1 + longest })
+}
+
+/// どの受けも攻め側の VCF で負ける局面(受け側の手番)で、いちばん粘る受けを選ぶ。
+/// 攻め側の四(五の点)があればその止め、なければ攻め側の VCF の筋の点(止める点)を先に、
+/// 次に盤の石の近くを調べ、攻め側の最短 VCF が最も長くなる受けを返す(受け側の四ノビは、他に候補が無いときだけ)。
+/// VCF が見つからない受けは手順を付けられないので選ばない。`limit` で時間を区切る。
+pub fn best_resistance(b: &mut Board, attacker: Stone, limit: Duration) -> Option<(Coord, VcfLine)> {
+    let deadline = Instant::now() + limit;
+    let a: crate::Color = attacker.into();
+    let d = a.opp();
+    let defender = attacker.other();
+    let position = Position::new(b.to_core(), defender, renju_core::RuleSpec::Renju, renju_core::PlayContext::FreePlay);
+    let legal = |i: usize| Coord::from_index(i).is_ok_and(|c| position.inspect(c) == Ok(MoveEffect::Continue));
+    let fives = crate::vcf::five_points_all(b, a);
+    let mut cands: Vec<usize> = Vec::new();
+    let push = |cands: &mut Vec<usize>, b: &Board, i: usize| {
+        if b.is_empty(i) && !cands.contains(&i) && legal(i) {
+            cands.push(i);
+        }
+    };
+    if !fives.is_empty() {
+        for &p in &fives {
+            push(&mut cands, b, p);
+        }
+    } else {
+        let mut vcf = Vcf::with_table(16);
+        vcf.set_limits(Instant::now() + limit / 4, Arc::new(AtomicBool::new(false)));
+        if let VcfResult::Found(line) = vcf.search(b, a, 2_000_000) {
+            for p in line.relevant_points() {
+                push(&mut cands, b, p);
+            }
+        }
+        // 石の近く(2路以内)
+        for i in 0..225 {
+            if b.is_empty(i) {
+                let (x, y) = ((i % 15) as i32, (i / 15) as i32);
+                let near = (-2..=2).any(|dy: i32| {
+                    (-2..=2).any(|dx: i32| {
+                        let (nx, ny) = (x + dx, y + dy);
+                        (0..15).contains(&nx) && (0..15).contains(&ny) && !b.is_empty((ny * 15 + nx) as usize)
+                    })
+                });
+                if near {
+                    push(&mut cands, b, i);
+                }
+            }
+        }
+    }
+    let four_before = crate::vcf::five_points_all(b, d).len();
+    let mut best: Option<(bool, usize, usize, VcfLine)> = None; // (四ノビでない, 攻め側の手数, 点, 手順)
+    for i in cands {
+        if Instant::now() >= deadline && best.is_some() {
+            break;
+        }
+        b.play(i, d);
+        let not_four = crate::vcf::five_points_all(b, d).len() <= four_before;
+        let mut vcf = Vcf::with_table(14);
+        vcf.set_limits(deadline.max(Instant::now() + Duration::from_millis(30)), Arc::new(AtomicBool::new(false)));
+        let r = vcf.shortest(b, a, 300_000, 40);
+        let r = match r {
+            VcfResult::Found(l) => Some(l),
+            // 最短が時間内に決まらなければ普通の VCF。見つからない受けは手順を付けられないので候補から外す
+            _ => match vcf.search(b, a, 300_000) {
+                VcfResult::Found(l) => Some(l),
+                _ => None,
+            },
+        };
+        b.undo();
+        if let Some(l) = r {
+            let key = (not_four, l.attacker_moves());
+            if best.as_ref().is_none_or(|(nf, n, _, _)| key > (*nf, *n)) {
+                best = Some((not_four, l.attacker_moves(), i, l));
+            }
+        }
+    }
+    best.map(|(_, _, p, l)| (Coord::from_index(p).unwrap(), l))
+}
+
+/// 攻め側の脅し(三・四・ミセ・フクミ)のあとの受け `reply` が、脅しを止めていないか(受け側の手番の局面 `b`)。
+///
+/// 止めていない = `reply` のあとも攻め側の最短 VCF が、受けずに攻め側がもう一手打てた場合(脅しそのもの)より長くならず、
+/// しかも VCF を無くすか、より長くする別の受けがある。そのときはその受けを返す(手順の致命的な誤り)。
+/// 打てない点も誤り。受け側の四(反撃)は止めとみなす。どの受けでも同じなら None(登録した手順のままでよい)。
+pub fn threat_not_stopped(b: &mut Board, attacker: Stone, reply: Coord, limit: Duration) -> Option<Coord> {
+    let t0 = Instant::now();
+    let a: crate::Color = attacker.into();
+    let d = a.opp();
+    let defender = attacker.other();
+    let position = Position::new(b.to_core(), defender, renju_core::RuleSpec::Renju, renju_core::PlayContext::FreePlay);
+    let legal = |i: usize| Coord::from_index(i).is_ok_and(|c| position.inspect(c) == Ok(MoveEffect::Continue));
+    let no_cancel = || Arc::new(AtomicBool::new(false));
+    // 攻め側の最短 VCF の手数(見つからなければ None)
+    let vcf_len = |b: &mut Board, ms: u64| -> Option<usize> {
+        let mut vcf = Vcf::with_table(14);
+        vcf.set_limits(Instant::now() + Duration::from_millis(ms), no_cancel());
+        match vcf.shortest(b, a, 300_000, 40) {
+            VcfResult::Found(l) => Some(l.attacker_moves()),
+            _ => match vcf.search(b, a, 300_000) {
+                VcfResult::Found(l) => Some(l.attacker_moves()),
+                _ => None,
+            },
+        }
+    };
+    let fallback = || {
+        let mut bb = b.clone();
+        best_resistance(&mut bb, attacker, limit).map(|(c, _)| c)
+    };
+    if !b.is_empty(reply.index()) || !legal(reply.index()) {
+        return fallback().or_else(|| (0..225).find(|&i| b.is_empty(i) && legal(i)).and_then(|i| Coord::from_index(i).ok()));
+    }
+    let fives = crate::vcf::five_points_all(b, a);
+    if !fives.is_empty() {
+        // 四を止めていない
+        return (!fives.contains(&reply.index()))
+            .then(|| fives.iter().copied().find(|&i| legal(i)).and_then(|i| Coord::from_index(i).ok()))
+            .flatten();
+    }
+    let four_before = crate::vcf::five_points_all(b, d).len();
+    b.play(reply.index(), d);
+    let counter_four = crate::vcf::five_points_all(b, d).len() > four_before;
+    let after_reply = if counter_four { None } else { vcf_len(b, 300) };
+    b.undo();
+    // 受けのあとに VCF が無い(止めた)、または受け側の四
+    let l_reply = after_reply?;
+    // 脅しそのもの: 受けずに攻め側が続けて打てたときの VCF の筋
+    let mut vcf = Vcf::with_table(16);
+    vcf.set_limits(Instant::now() + Duration::from_millis(300), no_cancel());
+    let VcfResult::Found(pass) = vcf.shortest(b, a, 500_000, 40) else {
+        return None;
+    };
+    if l_reply > pass.attacker_moves() {
+        return None; // 遅らせてはいる
+    }
+    // 脅しの VCF の筋に打った受け(止めに行っている)は、VCF そのものを無くす受けがあるときだけ誤りとする
+    let on_line = pass.relevant_points().contains(&reply.index());
+    // 止めていない: もっと良い受けがあるか(VCF が無くなる受けを優先、なければ VCF が長くなる受け)
+    let mut cands: Vec<usize> = Vec::new();
+    for p in pass.relevant_points() {
+        if b.is_empty(p) && legal(p) && !cands.contains(&p) {
+            cands.push(p);
+        }
+    }
+    for i in 0..225 {
+        if b.is_empty(i) && legal(i) && !cands.contains(&i) {
+            let (x, y) = ((i % 15) as i32, (i / 15) as i32);
+            let near = (-2..=2).any(|dy: i32| (-2..=2).any(|dx: i32| {
+                let (nx, ny) = (x + dx, y + dy);
+                (0..15).contains(&nx) && (0..15).contains(&ny) && !b.is_empty((ny * 15 + nx) as usize)
+            }));
+            if near {
+                cands.push(i);
+            }
+        }
+    }
+    let mut better: Option<(usize, usize)> = None; // (攻め側の手数, 点)
+    for i in cands {
+        if i == reply.index() {
+            continue;
+        }
+        if t0.elapsed() >= limit {
+            break;
+        }
+        b.play(i, d);
+        let four = crate::vcf::five_points_all(b, d).len() > four_before;
+        let mut l = if four { Some(0) } else { vcf_len(b, 150) };
+        if l.is_none() {
+            // 時間切れで見落としただけかもしれないので、長めに読み直す
+            l = vcf_len(b, 600);
+        }
+        b.undo();
+        match l {
+            // 四ノビでない受けで VCF が無くなる: 止める手がある
+            None => return Coord::from_index(i).ok(),
+            Some(n) if !on_line && n > l_reply && better.is_none_or(|(m, _)| n > m) => better = Some((n, i)),
+            _ => {}
+        }
+    }
+    better.and_then(|(_, i)| Coord::from_index(i).ok())
+}
+
+/// 受け側の手番で、攻め側の四(五の点)を受け側が止められない(止め点がどれも黒の禁手)か。
+/// 受け側に五の点があるときは受け側が先に五を打てるので false。
+pub fn unstoppable_four(pos: &Position, attacker: Stone) -> bool {
+    if pos.side_to_move() != attacker.other() {
+        return false;
+    }
+    let b = Board::from_core(pos.board());
+    let a: crate::Color = attacker.into();
+    let fives = crate::vcf::five_points_all(&b, a);
+    !fives.is_empty()
+        && crate::vcf::five_points_all(&b, a.opp()).is_empty()
+        && fives.iter().all(|&i| Coord::from_index(i).is_ok_and(|c| pos.inspect(c).is_err()))
+}
+
+/// 手順の中の「黒(受け側)が禁手で四を止める手」を直す(`start` は手順の初手の前の局面)。
+/// 攻め側の五の点が他にもあり、そこが打てるなら止め点を入れ替える(次の攻め側の手が残った点の五になる)。
+/// 打てる止め点が無ければ、黒は止められないので、その手の前で手順を終える。
+pub fn fix_forbidden_blocks(start: &Board, attacker: Stone, line: &mut Vec<(Coord, Stone, Option<ThreatKind>)>) {
+    let a: crate::Color = attacker.into();
+    let d = a.opp();
+    if d != crate::Color::Black {
+        return;
+    }
+    let mut b = start.clone();
+    let mut i = 0;
+    while i < line.len() {
+        let (c, s, _) = line[i];
+        if s != attacker && b.is_empty(c.index()) && crate::forbidden::core_forbidden(&b, c.index()).is_some() {
+            let fives = crate::vcf::five_points_all(&b, a);
+            if !fives.contains(&c.index()) {
+                return; // 四の止めではない(探索の手順としてはありえない)。手を加えない
+            }
+            let alt = fives
+                .iter()
+                .copied()
+                .find(|&p| p != c.index() && b.is_empty(p) && crate::forbidden::core_forbidden(&b, p).is_none());
+            match alt {
+                Some(p) => {
+                    let p = Coord::from_index(p).unwrap();
+                    line[i].0 = p;
+                    // 次の攻め側の手が入れ替えた点の五なら、禁手の点(攻め側は打てる)に五を打つ
+                    if let Some(next) = line.get_mut(i + 1) {
+                        if next.0 == p {
+                            next.0 = c;
+                        }
+                    }
+                }
+                None => {
+                    line.truncate(i);
+                    return;
+                }
+            }
+        }
+        let (c, s, _) = line[i];
+        if !b.is_empty(c.index()) {
+            return;
+        }
+        b.play(c.index(), if s == attacker { a } else { d });
+        i += 1;
+    }
 }
 
 pub(crate) fn implicit_reply(b: &mut Board, attacker: Stone) -> Option<(Coord, VcfLine)> {
@@ -356,5 +596,48 @@ mod tests {
         assert_eq!(before_vcf(&pure, &mut FastMap::default()), (true, 0));
         let longer = attack(ThreatKind::Four, attack(ThreatKind::OpenThree, pure));
         assert_eq!(before_vcf(&longer, &mut FastMap::default()), (false, 2));
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use crate::Color;
+
+    fn board(moves: &str) -> (Board, Stone) {
+        let mut b = Board::new();
+        let ms: Vec<&str> = moves.split_whitespace().collect();
+        for (i, m) in ms.iter().enumerate() {
+            b.play(Coord::parse_label(m).unwrap().index(), if i % 2 == 0 { Color::Black } else { Color::White });
+        }
+        (b, if ms.len() % 2 == 0 { Stone::Black } else { Stone::White }.other())
+    }
+
+    fn vcf_len(b: &mut Board, a: Color) -> Option<usize> {
+        let mut v = Vcf::with_table(14);
+        v.set_limits(Instant::now() + Duration::from_millis(3000), Arc::new(AtomicBool::new(false)));
+        match v.shortest(b, a, 3_000_000, 40) {
+            VcfResult::Found(l) => Some(l.attacker_moves()),
+            _ => None,
+        }
+    }
+
+    /// 調べるとき: STOP_MOVES="H8 H9 …" STOP_REPLY=D10 cargo test -p vct-engine --lib --release stop_debug -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn stop_debug() {
+        let (mut b, attacker) = board(&std::env::var("STOP_MOVES").unwrap());
+        let reply = Coord::parse_label(&std::env::var("STOP_REPLY").unwrap()).unwrap();
+        let a: Color = attacker.into();
+        println!("attacker {attacker:?} pass {:?}", vcf_len(&mut b, a));
+        b.play(reply.index(), a.opp());
+        println!("after {} {:?}", reply.label(), vcf_len(&mut b, a));
+        b.undo();
+        let r = threat_not_stopped(&mut b, attacker, reply, Duration::from_millis(1000));
+        println!("better {:?}", r.map(|c| c.label()));
+        if let Some(c) = r {
+            b.play(c.index(), a.opp());
+            println!("after {} {:?}", c.label(), vcf_len(&mut b, a));
+        }
     }
 }

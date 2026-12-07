@@ -18,26 +18,37 @@ enum PreCheck {
     Maybe,
 }
 
-/// 方向 d で `THREE` が立つとき、p と組んで棒四になる達四点のうち
-/// 「五でも禁手候補でもない(=確実に合法な棒四完成点)」が1つ以上あるか。
+/// 方向 d で `THREE` が立つときの達四点の合法性チェック結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThreeCheck {
+    /// 確実に合法な達四点が1つ以上ある(=確実に三)。
+    Confirmed,
+    /// すべての達四点候補が長連・四四で確定禁手(=絶対に三にならない)。
+    Invalid,
+    /// 複雑な達四点があり renju-core で確認が必要。
+    Maybe,
+}
+
+/// 方向 d で `THREE` が立つとき、p と組んで棒四になる達四点を調べる。
 #[inline]
-fn has_confirmed_three_vital(b: &Board, p: usize, d: usize) -> bool {
+fn check_three_vitals(b: &Board, p: usize, d: usize) -> ThreeCheck {
     let g = geom();
     let (l, pos) = g.line_of[p][d];
     if l == NO_LINE {
-        return false;
+        return ThreeCheck::Invalid;
     }
     let l = l as usize;
     let pos = pos as usize;
     let len = g.line_len[l] as usize;
     if len < 6 {
-        return false;
+        return ThreeCheck::Invalid;
     }
     let [bb, wb] = b.line_bits(l);
     let own = bb | (1u16 << pos);
     let occ = own | wb;
     let lo_min = pos.saturating_sub(3).max(1);
     let lo_max = pos.min(len.saturating_sub(5));
+    let mut saw_maybe = false;
     for lo in lo_min..=lo_max {
         // 棒四の両端 lo-1, lo+4 が空で、そのさらに外側が黒でない(=両端とも正確に五)
         if (occ & (1u16 << (lo - 1))) != 0 || (occ & (1u16 << (lo + 4))) != 0 {
@@ -57,25 +68,42 @@ fn has_confirmed_three_vital(b: &Board, p: usize, d: usize) -> bool {
         let vi = (seg & !occ).trailing_zeros() as usize;
         let vital = g.line_cells[l][vi] as usize;
         let vf = flags4(b, vital, Color::Black);
-        let mut risky = false;
+        let mut has_five = false;
+        let mut forbidden_other = false;
         let mut c3 = 0u8;
         for (d2, &x) in vf.iter().enumerate() {
             if d2 == d {
                 continue;
             }
-            if x & (FIVE | OVERLINE | FOUR) != 0 {
-                risky = true;
+            if x & FIVE != 0 {
+                has_five = true;
                 break;
+            }
+            // vital 自身が方向 d で棒四を作るため、他方向に長連または四があれば確定で禁手(長連/四四)
+            if x & (OVERLINE | FOUR) != 0 {
+                forbidden_other = true;
             }
             if x & CORE3 != 0 {
                 c3 += 1;
             }
         }
-        if !risky && c3 <= 1 {
-            return true;
+        if has_five {
+            // 他方向で五になる点は禁手ではないが、詳細判定は安全側で Maybe
+            saw_maybe = true;
+        } else if forbidden_other {
+            // この達四点は長連または四四で確定禁手 → 達四点として無効
+            continue;
+        } else if c3 <= 1 {
+            return ThreeCheck::Confirmed;
+        } else {
+            saw_maybe = true;
         }
     }
-    false
+    if saw_maybe {
+        ThreeCheck::Maybe
+    } else {
+        ThreeCheck::Invalid
+    }
 }
 
 /// 方向 d が `CORE3` のみ(`THREE` なし)のとき、近傍 ±4 の空点に他方向の棒四完成点があるか。
@@ -151,11 +179,22 @@ fn precheck(b: &Board, p: usize) -> PreCheck {
     for d in 0..4 {
         let bit = 1u8 << d;
         if three_mask & bit != 0 {
-            possible += 1;
-            if has_confirmed_three_vital(b, p, d) {
-                confirmed += 1;
-                if confirmed >= 2 {
-                    return PreCheck::Forbidden;
+            match check_three_vitals(b, p, d) {
+                ThreeCheck::Confirmed => {
+                    possible += 1;
+                    confirmed += 1;
+                    if confirmed >= 2 {
+                        return PreCheck::Forbidden;
+                    }
+                }
+                ThreeCheck::Maybe => {
+                    possible += 1;
+                }
+                ThreeCheck::Invalid => {
+                    // 達四点がすべて確定禁手でも、他方向棒四や黒五点絡みの例外があり得る場合のみ保守的に扱う
+                    if has_black_five || has_cross_straight_four(b, p, d) {
+                        possible += 1;
+                    }
                 }
             }
         } else if core3_mask & bit != 0 && (has_black_five || has_cross_straight_four(b, p, d)) {

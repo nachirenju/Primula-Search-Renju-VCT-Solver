@@ -408,8 +408,17 @@ fn add_sat(a: u32, b: u32) -> u32 {
 
 impl Solver {
     pub fn new(att: Color, opt: SolveOptions, cancel: Arc<AtomicBool>) -> Self {
-        let defer_all = opt.defer_all_fours || std::env::var_os("VCT_DEFERALL").is_some();
         let prune = opt.prune || std::env::var_os("VCT_PRUNE").is_some();
+        Self::new_with_prune(att, opt, prune, cancel)
+    }
+
+    pub(crate) fn new_with_prune(
+        att: Color,
+        opt: SolveOptions,
+        prune: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        let defer_all = opt.defer_all_fours || std::env::var_os("VCT_DEFERALL").is_some();
         let mut hint_set = [false; CELLS];
         for &m in opt.hint_moves.iter().flatten() {
             if m < CELLS {
@@ -718,8 +727,11 @@ impl Solver {
         let a = self.att;
         let d = a.opp();
         // 1〜3: 五・相手の四・VCF(VCF探索が五と相手の四の処理を含む)
+        // 非葉 OR 節点では VCF が予算切れでも直後に四を含む全子を展開するため、
+        // 予算を抑えて石の多い中終盤での VCF 爆食を防ぐ(完全性は損なわない)。
         let n0 = self.vcf.nodes;
-        let r0 = self.vcf(b, a, self.opt.vcf_budget);
+        let or_vcf_budget = self.opt.vcf_budget.min(20_000);
+        let r0 = self.vcf(b, a, or_vcf_budget);
         self.stats.site_nodes[0] += self.vcf.nodes - n0;
         if !self.measure4 {
         } else if b.has_five_point(d) {
@@ -1513,7 +1525,7 @@ impl Solver {
             // 手数上限の葉: 脅しの分類はせず、VCF の有無だけを見る
             self.cap_hit = true;
             let n0 = self.vcf.nodes;
-            let leaf_budget = if self.prune && !self.final_cap {
+            let leaf_budget = if !self.final_cap {
                 self.opt.vcf_budget.min(self.prune_leaf_vcf)
             } else {
                 self.opt.vcf_budget

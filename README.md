@@ -15,10 +15,16 @@ cargo build --release --locked -p primula-cli
 ```sh
 vct solve --notation h8h9i8g9j8f9k8a1 --time 5
 vct vcf --notation h8h9i8g9j8f9k8a1 --nodes 2000000
+vct solve --notation h8h9i8g9j8f9k8a1 --time 5 --optimize-defence 20
+vct respond --notation h8h9i8g9j8f9k8a1 --solution G8 --history G8
+vct play --notation h8h9i8g9j8f9k8a1
 vct solve --cells position.json --side white --time 5
 ```
 
 - `solve` は VCT を探索します。`--time` は制限時間（秒）、`--first J12` は初手の指定です。
+- `solve --optimize-defence 20` は、勝ちを証明した後に受けを最適化します（VCF に入るまでが長く、攻めを妨げる受けを選び直します）。結果の `defence` に最適化前後の比較が入り、`line` は最適化後の手順です。時間内に終わらなければ元の手順のままです。
+- `respond` は応手を返します。`--solution` に解答手順、`--history` に途中手順（攻め側から交互）を渡すと、最後の攻め手に対する受けの手を `reply` に返します。`status` は `five`・`illegal`・`missed_block`・`not_threat`・`book`・`forced`・`winning`・`refuted`・`unknown` のいずれかです。
+- `play` は問題として解く対話モードです。攻め側の手を座標で入力するとエンジンが受けます。`undo` で一手戻し、`giveup` で解答表示、`quit` で終了します。`--solution` を省くと先に解いて受けを最適化した手順を使います。
 - `vcf` は四追いを探索します。`--nodes` は探索ノードの上限です。
 - `--notation` は黒から交互に打った座標の並びです。`A1` が左下、`A15` が左上です。
 - `--cells` は左上から行順に並べた225要素の JSON 配列を読み込みます。空点は `0`、黒は `1`、白は `2` です。`--side black|white` で手番を指定します。攻め側は既定で手番の色になり、`--attacker black|white` で変更できます。

@@ -1,6 +1,6 @@
 //! 最短化モード。VCT を証明したあと、攻め側の不要な手を省いて手数をなるべく短くする。
 //!
-//! 手数は「防御側が一番長く粘ったときの攻め側の手数」(`OrProof::depth`。VCF の四も数える)。
+//! 手数は詰め連珠の手数(`OrProof::puzzle_depth`): 防御側が一番長く粘ったときの攻め側の手数で、最後の四追い(VCF)はまとめて1手。同じなら四追いも含めた全体(`OrProof::depth`)の短いほう。
 //! 手順:
 //!  1. 証明木の各節点を、より短い VCF で置き換えられるか調べる(VCF の最短化)。
 //!  2. 攻め手の上限を (現在の手数 − 1) 以下にして df-pn+ を最初から読み直す。
@@ -305,26 +305,46 @@ pub fn minimize(
         .unwrap_or(1);
     let width = mopt.threads.unwrap_or(cores).clamp(1, 3);
 
-    let before = first.depth() as u32;
+    let before = first.puzzle_depth() as u32;
     let mut best = refine(pos, attacker, &first, opt.vcf_budget, deadline);
-    // この値以下の手数の証明はない(読み切り)
+    // 詰め連珠の手数(四追いはまとめて1手)で比べ、同じなら四追いも含めた全体の短いほう
+    let key = |p: &OrProof| (p.puzzle_depth(), p.depth());
+    // この値以下の手数の証明はない(読み切り。詰め連珠の手数)
     let mut lower: u32 = 0;
     let mut rounds = 0u32;
     let mut exact = false;
+    // 1手(最初から四追い)で詰むか
+    if best.puzzle_depth() > 1 {
+        let mut b = Board::from_core(pos.board());
+        let mut vcf = Vcf::with_table(18);
+        vcf.set_limits(deadline, cancel.clone());
+        match vcf.search(&mut b, attacker.into(), (opt.vcf_budget as u64).max(2_000_000)) {
+            VcfResult::Found(l) => {
+                let p = OrProof::Vcf(l);
+                let mut v = Verifier::new(attacker, opt.vcf_budget as u64 * 10);
+                if v.verify(pos.board(), &p).is_ok() {
+                    best = p;
+                }
+            }
+            VcfResult::NotFound => lower = 1,
+            VcfResult::Unknown => {}
+        }
+    }
 
     while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
-        let cur = best.depth() as u32;
+        let cur = best.puzzle_depth() as u32;
         if cur <= lower + 1 {
             exact = true;
             break;
         }
-        // 読む上限: cur-1, cur-2, ... (lower より大きいものだけ)
-        let targets: Vec<u32> = (1..=width as u32)
+        // 読む上限(四追い以外の脅しの数): 上限 t の証明は詰め連珠の手数で t+1 以下なので、
+        // (cur-1) 手以下を探すには上限 cur-2, cur-3, … (lower 以下を探しても意味がないものは除く)
+        let targets: Vec<u32> = (2..=width as u32 + 1)
             .map(|j| cur.saturating_sub(j))
-            .filter(|&t| t >= 1 && t > lower)
+            .filter(|&t| t >= 1 && t + 1 > lower)
             .collect();
         if targets.is_empty() {
-            exact = true;
+            exact = cur <= lower + 1;
             break;
         }
         rounds += 1;
@@ -362,21 +382,22 @@ pub fn minimize(
                     let r = solve_vct(pos, attacker, &o, flags[j].clone());
                     if std::env::var_os("VCT_TRACE").is_some() {
                         eprintln!(
-                            "minimize: target={t} status={:?} unsure={} depth={:?} elapsed={:?}",
+                            "minimize: target={t} status={:?} unsure={} depth={:?} puzzle={:?} elapsed={:?}",
                             r.status,
                             r.stats.unsure,
                             r.proof.as_ref().map(|p| p.depth()),
+                            r.proof.as_ref().map(|p| p.puzzle_depth()),
                             r.stats.elapsed
                         );
                     }
                     match (r.status, r.proof) {
                         (VctStatus::Proven, Some(p)) => {
                             let p = refine(pos, attacker, &p, opt.vcf_budget, deadline);
-                            let d = p.depth() as u32;
+                            let d = p.puzzle_depth() as u32;
                             if d < cur {
-                                // これ以上の上限を読んでいる担当は不要
+                                // この手数より短い証明を出せない上限の担当は不要
                                 for (i, &ti) in targets.iter().enumerate() {
-                                    if i != j && ti >= d {
+                                    if i != j && ti + 1 >= d {
                                         flags[i].store(true, Ordering::Relaxed);
                                     }
                                 }
@@ -391,7 +412,8 @@ pub fn minimize(
                                 }
                             }
                             let mut d = disproved.lock().unwrap();
-                            *d = (*d).max(t);
+                            // 上限 t で詰みがない: 詰め連珠の手数で t+1 以下の詰みはない
+                            *d = (*d).max(t + 1);
                         }
                         _ => {}
                     }
@@ -403,7 +425,7 @@ pub fn minimize(
         let mut progressed = false;
         for (_, p) in found.into_inner().unwrap() {
             if let Some(p) = p {
-                if (p.depth() as u32) < best.depth() as u32 {
+                if key(&p) < key(&best) {
                     best = p;
                     progressed = true;
                 }
@@ -411,7 +433,7 @@ pub fn minimize(
         }
         if !progressed {
             // 全体の読み直しでは進まなかった: 証明木の最長の枝を局所的に組み直す
-            let cur = best.depth() as u32;
+            let cur = best.puzzle_depth() as u32;
             if cur > lower + 1 && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
                 let mut b = Board::from_core(pos.board());
                 let mut im = Improver {
@@ -424,9 +446,10 @@ pub fn minimize(
                     vcache: Default::default(),
                     fails: Default::default(),
                 };
-                if let Some(p2) = im.improve(&mut b, &best, cur - 1, false) {
+                // 局所の組み直しは全体の手数(四追いの四も数える)で短くし、詰め連珠の手数で比べて採用する
+                if let Some(p2) = im.improve(&mut b, &best, (best.depth() as u32).saturating_sub(1), false) {
                     let mut v = Verifier::new(attacker, opt.vcf_budget as u64 * 10);
-                    if (p2.depth() as u32) < cur && v.verify(pos.board(), &p2).is_ok() {
+                    if key(&p2) < key(&best) && v.verify(pos.board(), &p2).is_ok() {
                         best = p2;
                         progressed = true;
                     }
@@ -435,12 +458,12 @@ pub fn minimize(
         }
         if !progressed {
             // 進まなかった: 反証で下限が決まっていれば確定、そうでなければ時間切れなど
-            exact = (best.depth() as u32) <= lower + 1;
+            exact = (best.puzzle_depth() as u32) <= lower + 1;
             break;
         }
     }
 
-    let after = best.depth() as u32;
+    let after = best.puzzle_depth() as u32;
     if after <= lower + 1 {
         exact = true;
     }
