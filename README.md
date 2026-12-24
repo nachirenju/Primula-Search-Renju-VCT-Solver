@@ -33,6 +33,8 @@ vct solve --cells position.json --side white --time 5
 
 余詰めと受け探索は同梱エンジンの Rust API で利用できます。余詰めは [`alternatives::find_alternatives` / `along_line`](crates/primula-engine/src/alternatives.rs)、受け探索は [`defence::search`](crates/primula-engine/src/defence.rs) です。CLI のサブコマンドは `solve` と `vcf` の2つです。
 
+`solve` と `vcf` の実行記録（入力・結果・探索ログ）は、作業ディレクトリの `data/vct-cli-runs/` に保存されます。同じ局面の前回の記録があれば、時間の差も `comparison.jsonl` に残します。保存先は環境変数 `VCT_LOG_DIR` で変更できます。
+
 ## 依存関係と探索コード
 
 - ビルドには Rust と Cargo が必要です。CLI は JSON の入出力に `serde_json` を使います。間接依存も含めて Cargo が取得します。

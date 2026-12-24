@@ -5,6 +5,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::geom::{geom, CELLS, NO_LINE, NUM_LINES};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -101,14 +102,84 @@ pub struct Board {
     lines: [[u16; 2]; NUM_LINES],
     hash: u64,
     history: Vec<u8>,
-    /// 点ごとのパターンフラグのキャッシュ [色][点][方向](空点のみ有効, §3.3)。
-    flags: Box<[[[u8; 4]; CELLS]; 2]>,
-    /// 色ごとの「置くと四になる空点」「置くと五になる空点」のビット集合(§3.3)。
-    /// 線ごとに持つ([0]=四, [1]=五)[色][線] の u16 マスク。問い合わせ時に線をまたいで和を取る。
+    /// 線ごとのパターン(空点のフラグと点のマスク, §3.3)。線の石の並びだけで決まる。
+    info: Box<[LineInfo; NUM_LINES]>,
+    /// info の四・五のマスクの写し([0]=四, [1]=五)[色][線]。問い合わせ時に線をまたいで和を取る。
     lmask: [[[u16; NUM_LINES]; 2]; 2],
-    /// undo 用: 変更された空点の1方向フラグ(点, 方向, 黒, 白)と、手ごとの開始位置・4本の線のマスク・着手点自身の旧フラグ
-    saved_flags: Vec<(u8, u8, u8, u8)>,
-    saved_marks: Vec<(u32, [[[u16; 4]; 2]; 2], [u8; 4], [u8; 4])>,
+    /// undo 用: 手ごとの、着手点を通る4本の線の旧パターン
+    saved: Vec<[LineInfo; 4]>,
+}
+
+/// 線1本のパターン。線の長さと黒白の石の並びだけの関数なので、計算結果をメモから写して使える。
+#[derive(Clone, Copy, Default)]
+struct LineInfo {
+    /// メモの照合用: 黒のビット列(線の長さの位置に番兵) | 白のビット列 << 16。0 は未使用
+    key: u32,
+    /// [色] 置くと四になる空点
+    four: [u16; 2],
+    /// [色] 置くと五になる空点
+    five: [u16; 2],
+    /// [色] 置くと三になる空点
+    three: [u16; 2],
+    /// [攻め側の色] VCF の関連領域への寄与(vcf::line_zone)
+    zone: [u16; 2],
+    /// [色][線上の位置] のフラグ(石のある点と線の外は 0。位置15は常に 0 で「線なし」に使う)
+    flags: [[u8; 16]; 2],
+}
+
+const MEMO_BITS: u32 = 13;
+thread_local! {
+    /// 線の状態 → パターンのメモ(直接写像, 衝突したら上書き)。
+    static LINE_MEMO: Box<[Cell<LineInfo>]> =
+        vec![Cell::new(LineInfo::default()); 1 << MEMO_BITS].into_boxed_slice();
+}
+
+/// 線1本のパターンを窓パターン表から計算する。
+fn compute_line(bb: u16, wb: u16, len: u32, key: u32) -> LineInfo {
+    let t = crate::pattern::tables();
+    let (tb, tw, p3): (&[u8], &[u8], &[u32; 2048]) = (&t.t[0][..], &t.t[1][..], &t.p3);
+    let mut r = LineInfo { key, ..Default::default() };
+    let wall = u32::MAX << len;
+    let (bb32, wb32) = (bb as u32, wb as u32);
+    let own = [bb32 << 5, wb32 << 5];
+    let blk = [((wb32 | wall) << 5) | 0x1F, ((bb32 | wall) << 5) | 0x1F];
+    // 線上の自石が1個以下の色は、どの空点のフラグも 0
+    // (pattern の table_properties_used_by_board で全キーを確認済み)
+    let few = [bb.count_ones() <= 1, wb.count_ones() <= 1];
+    for (c, tab) in [tb, tw].into_iter().enumerate() {
+        if few[c] {
+            continue;
+        }
+        for i in 0..len {
+            if (bb | wb) & (1 << i) != 0 {
+                continue;
+            }
+            let k = crate::pattern::key3(p3, (own[c] >> i) & 0x7FF, (blk[c] >> i) & 0x7FF);
+            let x = tab[k as usize];
+            r.flags[c][i as usize] = x;
+            r.four[c] |= u16::from(x & crate::pattern::FOUR != 0) << i;
+            r.five[c] |= u16::from(x & crate::pattern::FIVE != 0) << i;
+            r.three[c] |= u16::from(x & crate::pattern::THREE != 0) << i;
+        }
+    }
+    r.zone = [
+        crate::vcf::line_zone(bb, wb, len),
+        crate::vcf::line_zone(wb, bb, len),
+    ];
+    r
+}
+
+#[inline]
+fn line_info(memo: &[Cell<LineInfo>], bb: u16, wb: u16, len: u32) -> LineInfo {
+    let key = bb as u32 | (1 << len) | ((wb as u32) << 16);
+    let slot = &memo[(key.wrapping_mul(0x9E37_79B1) >> (32 - MEMO_BITS)) as usize];
+    let hit = slot.get();
+    if hit.key == key {
+        return hit;
+    }
+    let r = compute_line(bb, wb, len, key);
+    slot.set(r);
+    r
 }
 
 impl Clone for Board {
@@ -121,10 +192,9 @@ impl Clone for Board {
             lines: self.lines,
             hash: self.hash,
             history: self.history.clone(),
-            flags: self.flags.clone(),
+            info: self.info.clone(),
             lmask: self.lmask,
-            saved_flags: self.saved_flags.clone(),
-            saved_marks: self.saved_marks.clone(),
+            saved: self.saved.clone(),
         }
     }
 }
@@ -153,30 +223,7 @@ impl Default for Board {
 
 impl Board {
     pub fn new() -> Self {
-        static EMPTY_FLAGS: OnceLock<Box<[[[u8; 4]; CELLS]; 2]>> = OnceLock::new();
-        let flags = EMPTY_FLAGS
-            .get_or_init(|| {
-                let mut b = Board {
-                    id: 0,
-                    touched_lines: [0; 64],
-                    line_touches: 0,
-                    cells: [EMPTY; CELLS],
-                    lines: [[0; 2]; NUM_LINES],
-                    hash: 0,
-                    history: Vec::new(),
-                    flags: Box::new([[[0; 4]; CELLS]; 2]),
-                    lmask: [[[0; NUM_LINES]; 2]; 2],
-                    saved_flags: Vec::new(),
-                    saved_marks: Vec::new(),
-                };
-                for p in 0..CELLS {
-                    for d in 0..4 {
-                        b.refresh(p, d);
-                    }
-                }
-                b.flags
-            })
-            .clone();
+        let g = geom();
         Board {
             id: next_board_id(),
             touched_lines: [0; 64],
@@ -185,99 +232,81 @@ impl Board {
             lines: [[0; 2]; NUM_LINES],
             hash: 0,
             history: Vec::with_capacity(CELLS),
-            flags,
+            info: Box::new(std::array::from_fn(|l| {
+                let len = g.line_len[l] as u32;
+                compute_line(0, 0, len, 1 << len)
+            })),
             lmask: [[[0; NUM_LINES]; 2]; 2],
-            saved_flags: Vec::with_capacity(CELLS * 48),
-            saved_marks: Vec::with_capacity(CELLS),
+            saved: Vec::with_capacity(64),
         }
+    }
+
+    /// p を通る4本の線のパターンを保存しつつ、今の石の並びのものに置き換える。
+    fn save_and_refresh_around(&mut self, p: usize) {
+        let g = geom();
+        let mut old = [LineInfo::default(); 4];
+        LINE_MEMO.with(|memo| {
+            for d in 0..4 {
+                let l = g.line_of[p][d].0;
+                if l == NO_LINE {
+                    continue;
+                }
+                let l = l as usize;
+                let [bb, wb] = self.lines[l];
+                old[d] = self.info[l];
+                let new = line_info(memo, bb, wb, g.line_len[l] as u32);
+                self.set_line(l, &new);
+            }
+        });
+        self.saved.push(old);
     }
 
     #[inline]
-    fn refresh(&mut self, q: usize, d: usize) {
-        if self.cells[q] != EMPTY {
-            self.flags[0][q][d] = 0;
-            self.flags[1][q][d] = 0;
-            return;
-        }
-        let t = crate::pattern::tables();
-        for c in [Color::Black, Color::White] {
-            self.flags[c.idx()][q][d] = t.t[c.idx()][self.window_key(q, d, c) as usize];
+    fn set_line(&mut self, l: usize, x: &LineInfo) {
+        self.info[l] = *x;
+        for c in 0..2 {
+            self.lmask[0][c][l] = x.four[c];
+            self.lmask[1][c][l] = x.five[c];
         }
     }
 
-    /// p を通る4本の線上 ±5 の点のフラグを保存しつつ更新する(線ビットから窓キーを直接作る)。
-    fn save_and_refresh_around(&mut self, p: usize) {
-        let g = geom();
-        let t = crate::pattern::tables();
-        // 表はスライスにしてループの外で取り出す(Vec 経由だとループのたびに読み直していた)
-        let (tb, tw, p3): (&[u8], &[u8], &[u32; 2048]) = (&t.t[0][..], &t.t[1][..], &t.p3);
-        let mark = self.saved_flags.len() as u32;
-        let mut st = [[[0u16; 4]; 2]; 2];
-        for d in 0..4 {
-            let (l, pos) = g.line_of[p][d];
-            if l == NO_LINE {
-                continue;
-            }
-            let l = l as usize;
-            st[0][0][d] = self.lmask[0][0][l];
-            st[0][1][d] = self.lmask[0][1][l];
-            st[1][0][d] = self.lmask[1][0][l];
-            st[1][1][d] = self.lmask[1][1][l];
-            let len = g.line_len[l] as u32;
-            let [bb, wb] = self.lines[l];
-            let wall = u32::MAX << len;
-            let own = [(bb as u32) << 5, (wb as u32) << 5];
-            let blk = [
-                ((wb as u32 | wall) << 5) | 0x1F,
-                ((bb as u32 | wall) << 5) | 0x1F,
-            ];
-            let lo = pos.saturating_sub(5) as u32;
-            let hi = (pos as u32 + 5).min(len - 1);
-            let seg = !(((1u32 << (hi + 1)) - 1) & !((1u32 << lo) - 1)) as u16;
-            let (mut f4b, mut f4w, mut f5b, mut f5w) = (0u16, 0u16, 0u16, 0u16);
-            let occ = bb | wb;
-            for i in lo..=hi {
-                if occ & (1 << i) != 0 {
-                    continue;
-                }
-                let q = g.line_cells[l][i as usize] as usize;
-                let kb = crate::pattern::key3(p3, (own[0] >> i) & 0x7FF, (blk[0] >> i) & 0x7FF);
-                let kw = crate::pattern::key3(p3, (own[1] >> i) & 0x7FF, (blk[1] >> i) & 0x7FF);
-                let (xb, xw) = (tb[kb as usize], tw[kw as usize]);
-                let old_b = self.flags[0][q][d];
-                let old_w = self.flags[1][q][d];
-                if old_b != xb || old_w != xw {
-                    self.saved_flags.push((q as u8, d as u8, old_b, old_w));
-                    self.flags[0][q][d] = xb;
-                    self.flags[1][q][d] = xw;
-                }
-                f4b |= (((xb >> 2) & 1) as u16) << i;
-                f4w |= (((xw >> 2) & 1) as u16) << i;
-                f5b |= ((xb & 1) as u16) << i;
-                f5w |= ((xw & 1) as u16) << i;
-            }
-            let m = &mut self.lmask;
-            m[0][0][l] = (m[0][0][l] & seg) | f4b;
-            m[0][1][l] = (m[0][1][l] & seg) | f4w;
-            m[1][0][l] = (m[1][0][l] & seg) | f5b;
-            m[1][1][l] = (m[1][1][l] & seg) | f5w;
-        }
-        self.saved_marks
-            .push((mark, st, self.flags[0][p], self.flags[1][p]));
-        self.flags[0][p] = [0; 4];
-        self.flags[1][p] = [0; 4];
+    /// 線 l の [四, 三] の点のマスク(色 c が置くと四・三になる空点)。
+    #[inline]
+    pub(crate) fn line_four_three(&self, l: usize, c: Color) -> [u16; 2] {
+        let x = &self.info[l];
+        [x.four[c.idx()], x.three[c.idx()]]
+    }
+
+    /// 線 l の、攻め側 att の VCF の関連領域への寄与(vcf::zone_of の線1本分)。
+    #[inline]
+    pub(crate) fn line_zone_mask(&self, l: usize, att: Color) -> u16 {
+        self.info[l].zone[att.idx()]
+    }
+
+    /// lmask[kind][c] のどれかの線が 0 でないか(分岐なしの OR 畳み込み。ベクトル化される)。
+    #[inline]
+    fn any_mask(&self, kind: usize, c: Color) -> bool {
+        self.lmask[kind][c.idx()].iter().fold(0u16, |a, &x| a | x) != 0
     }
 
     fn union_bits(&self, kind: usize, c: Color) -> [u64; 4] {
         let g = geom();
         let mut out = [0u64; 4];
-        for (l, &mk) in self.lmask[kind][c.idx()].iter().enumerate() {
-            let mut x = mk;
-            while x != 0 {
-                let i = x.trailing_zeros() as usize;
-                x &= x - 1;
-                let q = g.line_cells[l][i] as usize;
-                out[q >> 6] |= 1 << (q & 63);
+        // 線4本ずつまとめて 0 を読み飛ばす(四・五の点がある線はふつう数本しかない)
+        const _: () = assert!(NUM_LINES % 4 == 0, "chunks_exact(4) で線を取りこぼさない");
+        for (ci, chunk) in self.lmask[kind][c.idx()].chunks_exact(4).enumerate() {
+            if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) == 0 {
+                continue;
+            }
+            for (j, &mk) in chunk.iter().enumerate() {
+                let l = ci * 4 + j;
+                let mut x = mk;
+                while x != 0 {
+                    let i = x.trailing_zeros() as usize;
+                    x &= x - 1;
+                    let q = g.line_cells[l][i] as usize;
+                    out[q >> 6] |= 1 << (q & 63);
+                }
             }
         }
         out
@@ -312,8 +341,6 @@ impl Board {
     #[inline]
     pub fn five_points_if(&self, p: usize, c: Color, dirs: u8, out: &mut Vec<usize>) {
         let g = geom();
-        let t = crate::pattern::tables();
-        let (tab, p3): (&[u8], &[u32; 2048]) = (&t.t[c.idx()][..], &t.p3);
         for d in 0..4 {
             if dirs & (1 << d) == 0 {
                 continue;
@@ -331,16 +358,21 @@ impl Board {
             };
             let own = own | (1 << pos);
             let occ = own | opp;
-            let own_ext = own << 5;
-            let blk_ext = ((opp | (u32::MAX << len)) << 5) | 0x1F;
             let lo = (pos as u32).saturating_sub(4);
             let hi = (pos as u32 + 4).min(len - 1);
             for i in lo..=hi {
                 if occ & (1 << i) != 0 {
                     continue;
                 }
-                let k = crate::pattern::key3(p3, (own_ext >> i) & 0x7FF, (blk_ext >> i) & 0x7FF);
-                if tab[k as usize] & crate::pattern::FIVE != 0 {
+                // 表の FIVE と同じ判定を連の長さで直接: i に置いた連が 5(黒)/ 5 以上(白)
+                // (pattern の table_properties_used_by_board で全キーを確認済み)
+                let x = own | (1 << i);
+                let run = (!(x >> i)).trailing_zeros() + (!(x << (31 - i))).leading_zeros() - 1;
+                let five = match c {
+                    Color::Black => run == 5,
+                    Color::White => run >= 5,
+                };
+                if five {
                     let q = g.line_cells[l][i as usize] as usize;
                     if !out.contains(&q) {
                         out.push(q);
@@ -348,6 +380,35 @@ impl Board {
                 }
             }
         }
+    }
+
+    /// 点 p(石があってもよい)を空点とみなしたとき、色 c が p に置くと五になるか
+    /// (p の石を取り除いた盤での five_bits(c) に p が入るかと同じ。盤は変えない)。
+    pub fn five_if_vacant(&self, p: usize, c: Color) -> bool {
+        let g = geom();
+        let t = crate::pattern::tables();
+        let (tab, p3): (&[u8], &[u32; 2048]) = (&t.t[c.idx()][..], &t.p3);
+        for d in 0..4 {
+            let (l, pos) = g.line_of[p][d];
+            if l == NO_LINE {
+                continue;
+            }
+            let len = g.line_len[l as usize] as u32;
+            let [bb, wb] = self.lines[l as usize];
+            let (own, opp) = match c {
+                Color::Black => (bb as u32, wb as u32),
+                Color::White => (wb as u32, bb as u32),
+            };
+            let vacant = !(1u32 << pos);
+            let own_ext = (own & vacant) << 5;
+            let blk_ext = (((opp & vacant) | (u32::MAX << len)) << 5) | 0x1F;
+            let s = pos as u32;
+            let k = crate::pattern::key3(p3, (own_ext >> s) & 0x7FF, (blk_ext >> s) & 0x7FF);
+            if tab[k as usize] & crate::pattern::FIVE != 0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// 色 c が置くと四(どれかの方向)になる空点。黒の禁手は含みうる。
@@ -358,7 +419,7 @@ impl Board {
     /// 色 c に四を打てる点があるか。
     #[inline]
     pub fn has_four_point(&self, c: Color) -> bool {
-        self.lmask[0][c.idx()].iter().any(|&x| x != 0)
+        self.any_mask(0, c)
     }
     /// 色 c が置くと五になる空点。
     #[inline]
@@ -367,13 +428,18 @@ impl Board {
     }
     #[inline]
     pub fn has_five_point(&self, c: Color) -> bool {
-        self.lmask[1][c.idx()].iter().any(|&x| x != 0)
+        self.any_mask(1, c)
     }
 
     /// 空点 p に色 c を置いたときの4方向のフラグ(キャッシュ)。
     #[inline]
     pub fn flags4(&self, p: usize, c: Color) -> [u8; 4] {
-        self.flags[c.idx()][p]
+        let g = geom();
+        let c = c.idx();
+        std::array::from_fn(|d| {
+            let (l, pos) = g.flag_at[p][d];
+            self.info[l as usize].flags[c][(pos & 15) as usize]
+        })
     }
 
     #[inline]
@@ -482,23 +548,11 @@ impl Board {
         }
         self.line_touches = touches;
         self.hash ^= zobrist().stone[c.idx()][p];
-        let (mark, st, old_pb, old_pw) = self.saved_marks.pop().expect("saved state");
-        self.flags[0][p] = old_pb;
-        self.flags[1][p] = old_pw;
-        let start = mark as usize;
-        for &(q, d, fbk, fwh) in &self.saved_flags[start..] {
-            self.flags[0][q as usize][d as usize] = fbk;
-            self.flags[1][q as usize][d as usize] = fwh;
-        }
-        self.saved_flags.truncate(start);
+        let old = self.saved.pop().expect("saved state");
         for d in 0..4 {
             let l = g.line_of[p][d].0;
             if l != NO_LINE {
-                let l = l as usize;
-                self.lmask[0][0][l] = st[0][0][d];
-                self.lmask[0][1][l] = st[0][1][d];
-                self.lmask[1][0][l] = st[1][0][d];
-                self.lmask[1][1][l] = st[1][1][d];
+                self.set_line(l as usize, &old[d]);
             }
         }
         p
@@ -565,6 +619,10 @@ mod tests {
             for i in 0..n {
                 let p = (splitmix64(&mut rng) % CELLS as u64) as usize;
                 if b.is_empty(p) {
+                    let was: Vec<bool> = [Color::Black, Color::White]
+                        .iter()
+                        .map(|&c| bits_iter(b.five_bits(c)).any(|q| q == p))
+                        .collect();
                     b.play(
                         p,
                         if i % 2 == 0 {
@@ -573,6 +631,8 @@ mod tests {
                             Color::White
                         },
                     );
+                    assert!(was[0] == b.five_if_vacant(p, Color::Black));
+                    assert!(was[1] == b.five_if_vacant(p, Color::White));
                     played += 1;
                 }
             }
@@ -587,6 +647,18 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(fours, expect);
+                assert_eq!(b.has_four_point(c), !fours.is_empty());
+                let fives: Vec<usize> = bits_iter(b.five_bits(c)).collect();
+                let expect5: Vec<usize> = (0..CELLS)
+                    .filter(|&p| {
+                        b.is_empty(p)
+                            && b.flags4(p, c)
+                                .iter()
+                                .any(|&f| f & crate::pattern::FIVE != 0)
+                    })
+                    .collect();
+                assert_eq!(fives, expect5);
+                assert_eq!(b.has_five_point(c), !fives.is_empty());
             }
             for p in 0..CELLS {
                 if b.is_empty(p) {

@@ -6,6 +6,7 @@
 //!    邪魔しない四 = 四ノビ→止めの後も攻め側の脅しが続き、止めの1手を除くと
 //!    四を使わない最長の受けより長くならない四(手数を水増しするだけの四)。
 //! ③ ①が同じ受けの中では、次の攻め側の手がなるべく唯一になる(余詰の少ない)受けを選ぶ。
+//!    ただし①が同じなら四ノビでない受けを先にする(四ノビは手数が伸びるときだけ使う)。
 //!
 //! 受けが証明木に無い(どの受けも攻め側の VCF で負ける)ところでは、攻め側の最短 VCF が最も長くなる受けを選ぶ。
 //! 時間は `DefOptOptions::time_limit` で1問あたりに区切る。時間が尽きたら、残りは証明木の手数だけで選ぶ。
@@ -157,8 +158,20 @@ impl Ctx {
         }
     }
 
+    /// 受け側が手を渡したときの攻め側の VCF の筋の点(打つ点と五の点)。この点に打つ受けは攻め筋を邪魔する。
+    /// VCF が見つからなければ空。
+    fn threat_zone(&mut self, b: &mut Board) -> Vec<usize> {
+        self.vcf.set_limits(Instant::now() + Duration::from_millis(400), Arc::new(AtomicBool::new(false)));
+        match self.vcf.search(b, self.a, 200_000) {
+            VcfResult::Found(l) => l.relevant_points(),
+            _ => Vec::new(),
+        }
+    }
+
     /// 受け dd(盤には未着手)が四ノビか、攻め筋を邪魔しない四ノビかを調べる。
-    fn four_info(&mut self, b: &mut Board, dd: usize, sub: &OrProof) -> (bool, bool) {
+    /// 邪魔しない四 = 止めの後も攻め側の脅しが続き、四ノビの点も止め点も攻め側の VCF の筋(zone)に無い四。
+    /// トビ三の中止めのように、四ノビが攻め筋を止めている受けは邪魔しない四にしない。
+    fn four_info(&mut self, b: &mut Board, dd: usize, sub: &OrProof, zone: &[usize]) -> (bool, bool) {
         let before = five_points_all(b, self.d).len();
         b.play(dd, self.d);
         let after = five_points_all(b, self.d);
@@ -171,9 +184,11 @@ impl Ctx {
                 _ => after.first().copied(),
             };
             if let Some(p) = block.filter(|&p| b.is_empty(p)) {
-                b.play(p, self.a);
-                idle = self.pass_vcf(b) == Some(true);
-                b.undo();
+                if !zone.contains(&dd) && !zone.contains(&p) {
+                    b.play(p, self.a);
+                    idle = self.pass_vcf(b) == Some(true);
+                    b.undo();
+                }
             }
         }
         b.undo();
@@ -290,8 +305,11 @@ impl Ctx {
 
     /// 証明木に無い受け(どれも攻め側の VCF で負ける)の中から、攻め側の最短 VCF が最も長くなる受けを選ぶ。
     /// 受け側の四ノビと `exclude` の手は選ばない。
-    fn implicit(&mut self, b: &mut Board, exclude: &[usize], last: usize, budget: Duration) -> Option<(Coord, VcfLine)> {
+    /// 返り値: (受け, 受けが攻め筋を止める四ノビならその止め点, その後の攻め側の VCF)。
+    fn implicit(&mut self, b: &mut Board, exclude: &[usize], last: usize, budget: Duration) -> Option<(Coord, Option<Coord>, VcfLine)> {
         let ds = self.attacker.other();
+        // 攻め筋の点: ここに打つ四ノビ(トビ三の中止めなど)は、止めの1手ぶん攻めを長くする本物の受け
+        let zone = self.threat_zone(b);
         let pos = self.position(b, ds);
         let five_before = five_points_all(b, self.d).len();
         let (lx, ly) = ((last % 15) as i32, (last / 15) as i32);
@@ -311,7 +329,8 @@ impl Ctx {
         // 6割で全候補の最短 VCF を測り、残りで同じ長さの候補の「攻め側の勝ち筋の数」を数える
         let until = start + budget.mul_f64(0.6);
         let tie_until = start + budget;
-        let mut found: Vec<(usize, usize, VcfLine)> = Vec::new();
+        // (受け, 攻め側の手数, VCF, 四ノビの止め点)
+        let mut found: Vec<(usize, usize, VcfLine, Option<usize>)> = Vec::new();
         for i in moves {
             if Instant::now() >= until || self.cancel.load(Ordering::Relaxed) {
                 break;
@@ -321,7 +340,23 @@ impl Ctx {
             if !four {
                 self.vcf.set_limits(until.max(Instant::now() + Duration::from_millis(100)), self.cancel.clone());
                 if let VcfResult::Found(l) = self.vcf.shortest(b, self.a, 200_000, 60) {
-                    found.push((i, l.attacker_moves(), l));
+                    found.push((i, l.attacker_moves(), l, None));
+                }
+            } else if zone.contains(&i) {
+                // 攻め筋を止める四ノビ: 攻め側は止めるしかない(止め点が1つで打てるときだけ)。止めの1手 + その後の VCF
+                let fives = five_points_all(b, self.d);
+                let new: Vec<usize> = fives.into_iter().filter(|&p| b.is_empty(p)).collect();
+                if new.len() == 1 {
+                    let p = new[0];
+                    let after = self.position(b, self.attacker);
+                    if Coord::from_index(p).is_ok_and(|c| after.inspect(c) == Ok(MoveEffect::Continue)) {
+                        b.play(p, self.a);
+                        self.vcf.set_limits(until.max(Instant::now() + Duration::from_millis(100)), self.cancel.clone());
+                        if let VcfResult::Found(l) = self.vcf.shortest(b, self.a, 200_000, 60) {
+                            found.push((i, l.attacker_moves() + 1, l, Some(p)));
+                        }
+                        b.undo();
+                    }
                 }
             }
             b.undo();
@@ -330,12 +365,15 @@ impl Ctx {
         // (外から止めたトビ三や、片方しか止めない両ミセのように、勝ち筋を多く残す受けを避ける)。
         // 並びは近い順なので、それ以外の同点は近い手
         let top = found.iter().map(|x| x.1).max();
-        let mut best: Option<(usize, usize, VcfLine)> = None;
+        let mut best: Option<(usize, usize, VcfLine, Option<usize>)> = None;
         if let Some(top) = top {
             let tied: Vec<usize> = (0..found.len()).filter(|&k| found[k].1 == top).take(12).collect();
             let mut best_key: Option<(usize, usize)> = None;
             for (rank, &k) in tied.iter().enumerate() {
-                let wins = if tied.len() > 1 && Instant::now() < tie_until && !self.cancel.load(Ordering::Relaxed) {
+                // 同じ長さなら四ノビでない受けを先に(四ノビは勝ち筋を数えない)
+                let wins = if found[k].3.is_some() {
+                    usize::MAX
+                } else if tied.len() > 1 && Instant::now() < tie_until && !self.cancel.load(Ordering::Relaxed) {
                     b.play(found[k].0, self.d);
                     let n = self.winning_fours(b, tie_until);
                     b.undo();
@@ -349,9 +387,9 @@ impl Ctx {
                 }
             }
         }
-        best.map(|(i, _, l)| (Coord::from_index(i).unwrap(), l))
-            .or_else(|| crate::defence::best_resistance(b, self.attacker, Duration::from_millis(1500)))
-            .or_else(|| crate::defence::implicit_reply(b, self.attacker))
+        best.map(|(i, _, l, blk)| (Coord::from_index(i).unwrap(), blk.and_then(|p| Coord::from_index(p).ok()), l))
+            .or_else(|| crate::defence::best_resistance(b, self.attacker, Duration::from_millis(1500)).map(|(c, l)| (c, None, l)))
+            .or_else(|| crate::defence::implicit_reply(b, self.attacker).map(|(c, l)| (c, None, l)))
     }
 }
 
@@ -419,14 +457,16 @@ fn mark_idle_fours(cands: &mut [Cand]) {
     }
 }
 
-/// 選ぶ順: ① 長い順 → ③ 余詰の少ない順 → 未決着の少ない順 → 全手数の長い順 → 四ノビでない手 → 元の並び。
-fn rank_key(c: &DefCandidate) -> (std::cmp::Reverse<usize>, usize, usize, std::cmp::Reverse<usize>, bool) {
+/// 選ぶ順: ① 長い順 → 四ノビでない手 → ③ 余詰の少ない順 → 未決着の少ない順 → 全手数の長い順 → 元の並び。
+/// 手数が同じなら四ノビでない受けを先にする(余詰を減らせるのが四ノビだけなら、四ノビでない受けを選ぶ)。
+/// 四ノビは手数が伸びるときだけ選ばれる。
+fn rank_key(c: &DefCandidate) -> (std::cmp::Reverse<usize>, bool, usize, usize, std::cmp::Reverse<usize>) {
     (
         std::cmp::Reverse(c.before_vcf),
+        c.four,
         c.alternatives.unwrap_or(1000),
         c.alt_unresolved,
         std::cmp::Reverse(c.depth),
-        c.four,
     )
 }
 
@@ -444,7 +484,7 @@ pub fn strongest_lost_reply(b: &mut Board, attacker: Stone, last: usize, budget:
         cancel,
         vcf: Vcf::with_table(16),
     };
-    ctx.implicit(b, &[], last, budget)
+    ctx.implicit(b, &[], last, budget).map(|(c, _, l)| (c, l))
 }
 
 /// 証明木 `proof`(局面 `pos`、攻め側の手番)から、受け側を最適化した解答手順を作る。
@@ -523,10 +563,11 @@ pub fn optimize_defence(
             timed_out = true;
         }
 
+        let zone = ctx.threat_zone(&mut b);
         let mut cands: Vec<Cand> = v
             .iter()
             .map(|(dd, sub)| {
-                let (four, keeps_threat) = ctx.four_info(&mut b, *dd, sub);
+                let (four, keeps_threat) = ctx.four_info(&mut b, *dd, sub, &zone);
                 let mut cand = Cand {
                     info: DefCandidate {
                         mv: c(*dd),
@@ -561,8 +602,15 @@ pub fn optimize_defence(
             let found = ctx.implicit(&mut b, &exclude, mv, node_budget.min(Duration::from_secs(3)));
             if all_vcf && found.is_none() {
                 // 比べられなかった: 証明木の受けから選ぶ(下へ)
-            } else if let Some((reply, line)) = found {
+            } else if let Some((reply, block, line)) = found {
                 out.push((reply, ds, None));
+                if let Some(p) = block {
+                    // 受けの四ノビ(攻め筋を止める四)を止める攻め側の手。止めの1手として数える
+                    b.play(reply.index(), ctx.d);
+                    let kind = crate::classify(&ctx.position(&b, attacker), attacker, p).unwrap_or(ThreatKind::Fukumi);
+                    b.undo();
+                    out.push((p, attacker, Some(if kind == ThreatKind::Four { ThreatKind::Fukumi } else { kind })));
+                }
                 steps.push(DefStep {
                     index,
                     chosen: reply,

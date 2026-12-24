@@ -166,6 +166,11 @@ pub struct Stats {
     pub or_kids: u64,
     pub and_exp: u64,
     pub and_cands: u64,
+    /// 防御候補のうち着手前に除外できた数と、実際に分類した数。
+    pub defence_prefiltered: u64,
+    pub defence_classified: u64,
+    /// 未分類の受けを残したまま反証できた AND 節点の数。
+    pub deferred_defences_refuted: u64,
     pub and_kids: u64,
     /// VCF の予算切れのまま反証として扱った回数(0 でなければ「発見できず」は確定ではない)
     pub unsure: u64,
@@ -259,8 +264,16 @@ enum Reason {
     NoDefence,
 }
 
-/// 子の一覧。OR節点では未分類の候補(pending)を残し、必要になったら分類する(遅延生成)。
+struct AndPending {
+    moves: Vec<usize>,
+    alt: Vec<(VcfLine, crate::vcf::Zone)>,
+    inherited: Option<Rc<Vec<(u8, VcfLine)>>>,
+    retry_left: u32,
+}
+
+/// 分類済みの子と、OR・ANDそれぞれの未分類候補。
 struct Kids {
+    and_pending: Option<AndPending>,
     list: Vec<Child>,
     /// 未分類の候補(有望な順の逆: 末尾から取り出す)
     pending: Vec<u8>,
@@ -278,6 +291,7 @@ enum Eval {
 const REST_PN: u32 = 16;
 /// 1回に分類する候補数。
 const BATCH: usize = 12;
+const DEFENCE_BATCH: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -299,6 +313,9 @@ pub struct Solver {
     lines: FastMap<u64, VcfLine>,
     /// AND節点の脅しの状態(VCF手順・その影響範囲・本物の受け)。四ノビ→止めの後の AND 節点で引き継ぐ
     and_state: FastMap<u64, AndState>,
+    lazy_defence: bool,
+    defence_retry: u32,
+    threat_order_probe: bool,
     defer_counter: bool,
     reuse_defence_vcf: bool,
     /// AND節点の受けを退けた手順の一覧(四ノビ→止めの後の AND 節点へ引き継ぐ)。VCT_NO_ALT_INHERIT で無効
@@ -436,6 +453,12 @@ impl Solver {
             evals: FastMap::default(),
             lines: FastMap::default(),
             and_state: FastMap::default(),
+            lazy_defence: std::env::var_os("VCT_EAGER_DEFENCE").is_none(),
+            defence_retry: std::env::var("VCT_DEFENCE_RETRY")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+            threat_order_probe: std::env::var_os("VCT_THREAT_ORDER_PROBE").is_some(),
             defer_counter: std::env::var_os("VCT_NO_DEFER_COUNTER").is_none(),
             reuse_defence_vcf: std::env::var_os("VCT_NO_REUSE_DEFENCE_VCF").is_none(),
             extracted: Default::default(),
@@ -749,6 +772,9 @@ impl Solver {
             return Eval::Disproven { independent: matches!(r0, VcfResult::NotFound) };
         }
         let zone = self.vcf.last_zone; // r0 が完全な NotFound のときだけ Some
+        if let Some(zone) = zone {
+            self.vcf.remember_no_four(b, a, zone);
+        }
         let cands = if dfives.len() == 1 {
             dfives
         } else {
@@ -851,6 +877,7 @@ impl Solver {
             }
         }
         let kids = Rc::new(RefCell::new(Kids {
+            and_pending: None,
             list: Vec::new(),
             pending,
             counter_pending: false,
@@ -951,6 +978,13 @@ impl Solver {
                     } else {
                         0
                     };
+                    let order_bonus = if self.threat_order_probe
+                        && self.cur_hint != Some(m) && !self.hint_set[m]
+                    {
+                        self.threat_order_bonus(b, m, k, line.as_ref())
+                    } else {
+                        0
+                    };
                     if let Some(l) = line {
                         if self.lines.len() >= EVAL_CACHE_MAX {
                             self.lines.clear();
@@ -977,7 +1011,12 @@ impl Solver {
                     let pn0 = if self.cur_hint == Some(m) || self.hint_set[m] {
                         1
                     } else {
-                        (((pn0 + length_penalty) * self.hist_k) / (self.hist_k + hs)).max(1)
+                        let ranked = ((pn0 + length_penalty) * self.hist_k) / (self.hist_k + hs);
+                        if order_bonus == 0 {
+                            ranked.max(1)
+                        } else {
+                            (ranked.saturating_mul(8) / (8 + order_bonus)).max(1)
+                        }
                     };
                     Child {
                         mv: m as u8,
@@ -1008,6 +1047,54 @@ impl Solver {
     // ---- AND 節点(§5.1, §5.3) ----
     /// `early` = 子がすべて手数上限の葉: 生き残る受けが1つ見つかった時点で反証を返す。
     /// 戻り値の bool は「上限に依存しない完全な結果か」(false なら展開キャッシュに入れない)。
+    /// A bounded look at the continuation. This changes proof-number seeds only.
+    fn threat_order_bonus(
+        &mut self, b: &mut Board, mv: usize, kind: ThreatKind, line: Option<&VcfLine>,
+    ) -> u32 {
+        let a = self.att;
+        let d = a.opp();
+        let geometry = geom();
+        let connected = b.history().iter().rev()
+            .find(|&&p| b.get(p as usize) == crate::board::cell_of(a))
+            .is_some_and(|&p| crate::vcf::zone_contains(&geometry.near2[p as usize], mv));
+        let mut bonus = if connected { 2 } else { 0 };
+        b.play(mv, a);
+        if let Some(line) = line {
+            let zone = line_influence_mut(b, a, line);
+            let fours = b.four_bits(d);
+            let mut ordinary = crate::board::bits_iter(std::array::from_fn(|i| zone[i] & !fours[i]))
+                .filter(|&p| b.is_empty(p))
+                .collect::<Vec<_>>();
+            if ordinary.len() <= 12 {
+                ordinary.retain(|&p| {
+                    b.play(p, d);
+                    let holds = self.vcf.follow_line(b, a, line);
+                    b.undo();
+                    !holds
+                });
+                bonus += match ordinary.len() {
+                    0 => 16,
+                    1 => 8,
+                    2 => 4,
+                    _ => 0,
+                };
+            }
+        } else if kind == ThreatKind::Four {
+            let stops = five_points_all(b, a);
+            if let [stop] = stops.as_slice() {
+                b.play(*stop, d);
+                let followup = crate::board::bits_iter(geometry.near4[mv])
+                    .any(|p| b.is_empty(p) && static_score(b, p, a) >= STRONG);
+                b.undo();
+                if followup {
+                    bonus += 4;
+                }
+            }
+        }
+        b.undo();
+        bonus
+    }
+
     fn expand_and(&mut self, b: &mut Board, early: bool) -> (Eval, bool) {
         let a = self.att;
         let d = a.opp();
@@ -1024,6 +1111,7 @@ impl Solver {
             }
             return (
                 Eval::Children(Rc::new(RefCell::new(Kids {
+                    and_pending: None,
                     list: vec![Child {
                         mv: s as u8,
                         kind: None,
@@ -1057,7 +1145,20 @@ impl Solver {
         }
         let counter_pending = self.defer_counter && matches!(counter, VcfResult::Unknown);
         self.deferred_counters += u64::from(counter_pending);
-        let line = match self.lines.get(&b.key(d)).cloned() {
+        let inherited_line = if self.alt_inherit {
+            after4.and_then(|key| {
+                let lines = self.and_alts.get(&key)?;
+                lines.first().cloned()
+            })
+        } else {
+            None
+        };
+        let line = match self.lines.get(&b.key(d)).cloned().or_else(|| {
+            let line = inherited_line?;
+            let actual = self.vcf.follow_line_trace(b, a, &line)?;
+            self.alt_inherit_hits += 1;
+            Some(actual)
+        }) {
             Some(l) => l,
             None => match self.vcf(b, a, self.opt.vcf_budget) {
                 VcfResult::Found(l) => l,
@@ -1080,9 +1181,11 @@ impl Solver {
                 }
             },
         };
-        let sup = self.defence_superset(b, &line);
+        // 禁手の依存範囲は受けの超集合と影響範囲で共有する(盤を複製せずに b の上で求める)
+        let closure = forbidden_closure_mut(b, a, &line);
+        let sup = defence_superset_with(b, a, &line, &closure);
         let mut alt: Vec<(VcfLine, crate::vcf::Zone)> =
-            vec![(line.clone(), line_influence(b, a, &line))];
+            vec![(line.clone(), line_influence_with(b, a, &line, &closure))];
         // 四ノビ→止めの後なら、四ノビ前の AND 節点で受けを退けた手順を、この局面で通るものだけ加える。
         // 影響範囲はこの局面で計算し直すので、近道(範囲外の受けは再生せずに退けたとみなす)にも使える
         if self.alt_inherit {
@@ -1100,7 +1203,7 @@ impl Solver {
                         if alt.iter().any(|(x, _)| *x == t) {
                             continue;
                         }
-                        let z = line_influence(b, a, &t);
+                        let z = line_influence_mut(b, a, &t);
                         alt.push((t, z));
                         self.alt_inherit_hits += 1;
                     }
@@ -1109,142 +1212,48 @@ impl Solver {
         }
         self.stats.and_exp += 1;
         self.stats.and_cands += sup.len() as u64;
-        let mut kids = Vec::new();
         let inherited = if self.reuse_defence_vcf {
             after4.and_then(|key| self.defence_witnesses.get(&key).cloned())
         } else {
             None
         };
-        let mut witnesses = Vec::new();
-        for dd in sup {
-            if !self.legal(b, dd, d) {
-                continue;
-            }
-            let flags4_before = flags4(b, dd, d);
-            b.play(dd, d);
-            // 四ノビ dd とその止め点が、元の手順の影響範囲の外にあるか(脅しが続く=無駄な四ノビ)
-            let idle_four = flags4_before.iter().any(|&f| f & FOUR != 0) && {
-                let mut st = crate::board::bits_iter(b.five_bits(d));
-                match (st.next(), st.next()) {
-                    (Some(stop), None) => {
-                        !crate::vcf::zone_contains(&alt[0].1, dd)
-                            && !crate::vcf::zone_contains(&alt[0].1, stop)
-                    }
-                    _ => false,
-                }
-            };
-            // まず既知の手順(元の手順と、他の受けで見つかった別手順)が通るかを再生だけで確かめ、
-            // だめなら探索する
-            let n0 = self.vcf.nodes;
-            // 受けが防御側の四なら必ず再生で確かめる(攻め側は止めないといけない)
-            let counter4 = flags4_before.iter().any(|&f| f & FOUR != 0);
-            let mut refuted = !counter4
-                && !self.no_fast
-                && alt.iter().any(|(_, z)| !crate::vcf::zone_contains(z, dd));
-            if refuted {
-                self.stats.line_fast += 1;
-                if dbg_env().check_fast {
-                    let i = alt
-                        .iter()
-                        .position(|(_, z)| !crate::vcf::zone_contains(z, dd))
-                        .unwrap();
-                    let l = alt[i].0.clone();
-                    if !self.vcf.follow_line(b, a, &l) {
-                        b.undo();
-                        eprintln!(
-                            "FAST WRONG dd={} alt#{} line={:?} finish={:?} cells={:?}",
-                            renju_core::Coord::from_index(dd).unwrap().label(),
-                            i,
-                            l.moves
-                                .iter()
-                                .map(|&p| renju_core::Coord::from_index(p).unwrap().label())
-                                .collect::<Vec<_>>(),
-                            l.finish,
-                            b.cells().to_vec()
-                        );
-                        b.play(dd, d);
-                    }
-                }
-            } else {
-                refuted = alt.iter().any(|(l, _)| self.vcf.follow_line(b, a, l));
-            }
-            if !refuted {
-                if let Some(line) = inherited.as_ref().and_then(|lines| {
-                    let i = lines.binary_search_by_key(&(dd as u8), |(mv, _)| *mv).ok()?;
-                    Some(&lines[i].1)
-                }) {
-                    // 四ノビと止めで合法性や応手が変わるので、実盤面で再生した結果だけを使う。
-                    if self.vcf.follow_line(b, a, line) {
-                        self.defence_witness_hits += 1;
-                        witnesses.push((dd as u8, line.clone()));
-                        refuted = true;
-                    }
+        let lazy = self.lazy_defence && !early && !self.measure4
+            && self.opt.heuristic.is_none() && self.opt.guide.is_none();
+        let mut moves = sup;
+        if !self.no_fast && !dbg_env().check_fast {
+            let mut keep = [u64::MAX; 4];
+            for (_, zone) in &alt {
+                for (mask, word) in keep.iter_mut().zip(zone) {
+                    *mask &= word;
                 }
             }
-            let mut unsure = false;
-            if !refuted {
-                let r2 = self.vcf(b, a, self.opt.defence_vcf_budget);
-                unsure = matches!(r2, VcfResult::Unknown);
-                if let VcfResult::Found(l2) = r2 {
-                    refuted = true;
-                    if self.reuse_defence_vcf {
-                        witnesses.push((dd as u8, l2.clone()));
-                    }
-                    if alt.len() < 4 {
-                        // l2 はこの受け dd がある局面で見つかった手順。dd に依存しうる(例: 白石が黒の
-                        // 三三を解いて着手を合法にする)ので、dd のない局面でも通る場合だけ近道に使う
-                        b.undo();
-                        let ok_here = self.vcf.follow_line(b, a, &l2);
-                        let z = if ok_here {
-                            line_influence(b, a, &l2)
-                        } else {
-                            [u64::MAX; 4] // 近道には使わない(再生だけ)
-                        };
-                        b.play(dd, d);
-                        alt.push((l2, z));
-                    }
-                }
+            let fours = b.four_bits(d);
+            for (mask, word) in keep.iter_mut().zip(fours) {
+                *mask |= word;
             }
-            self.stats.site_nodes[4] += self.vcf.nodes - n0;
-            // 受けた後に攻め側に残る火力(§5.4.1)。小さいほど良い受けなので先に試す(§5.4.3)
-            let fire = if refuted || early { 0 } else { firepower(b, a) };
-            b.undo();
-            if refuted {
-                continue; // その受けは攻め側のVCFで負ける
-            }
-            if early {
-                return (Eval::Disproven { independent: false }, false); // 生き残る受けがある(上限の葉なので攻め側は続けられない)
-            }
-            let counter = counter4;
-            if counter {
-                self.stats.and_four_kids += 1;
-            }
-            kids.push(Child {
-                idle: counter && idle_four,
-                four: counter,
-                mv: dd as u8,
-                kind: None,
-                // 受けた後に攻め側の火力が小さいほど勝ち切りにくい(§5.4.3: |D|×(1+K/(1+S)))
-                // 予算切れで判定できなかった受けは、実は攻め側のVCFで負けることが多い。
-                // 読み切った本物の受けより軽く数えて、AND節点の証明数を水増ししない
-                pn0: if unsure {
-                    1
-                } else if self.k_def == 0 {
-                    self.def_w
-                } else {
-                    self.def_w + self.k_def / (1 + fire / 4)
-                },
-                dn0: if unsure {
-                    30
-                } else if counter {
-                    1
-                } else if self.order_defence {
-                    defence_dn(b, a, dd, flags4_before, &line, fire)
-                } else {
-                    (1 + fire / 8).min(30)
-                },
-            });
+            let before = moves.len();
+            moves.retain(|&m| crate::vcf::zone_contains(&keep, m));
+            self.stats.line_fast += (before - moves.len()) as u64;
+            self.stats.defence_prefiltered += (before - moves.len()) as u64;
         }
+        if lazy {
+            if let Some(Eval::Children(parent)) = after4.and_then(|key| self.evals.get(&key)) {
+                let parent = parent.borrow();
+                moves.sort_by_key(|&m| !parent.list.iter().any(|c| c.mv as usize == m));
+            }
+        }
+        let count = if lazy { DEFENCE_BATCH } else { moves.len() };
+        let mut pending = AndPending {
+            moves,
+            alt,
+            inherited,
+            retry_left: self.defence_retry.saturating_mul(4),
+        };
+        let (mut kids, stopped) = self.classify_defences(b, &mut pending, count, early);
+        if stopped {
+            return (Eval::Disproven { independent: false }, false);
+        }
+        let alt = &pending.alt;
         self.stats.and_kids += kids.len() as u64;
         if self.measure4 {
             let us = t_and.elapsed().as_micros() as u64;
@@ -1285,20 +1294,8 @@ impl Solver {
                 },
             );
         }
-        if self.alt_inherit {
-            if self.and_alts.len() >= EVAL_CACHE_MAX {
-                self.and_alts.clear();
-            }
-            self.and_alts
-                .insert(b.key(d), Rc::new(alt.iter().map(|(l, _)| l.clone()).collect()));
-        }
-        if !witnesses.is_empty() {
-            if self.defence_witnesses.len() >= self.witness_cap {
-                self.defence_witnesses.clear();
-            }
-            self.defence_witnesses.insert(b.key(d), Rc::new(witnesses));
-        }
-        if kids.is_empty() && !counter_pending {
+        let and_pending = (!pending.moves.is_empty()).then_some(pending);
+        if kids.is_empty() && and_pending.is_none() && !counter_pending {
             return (Eval::Proven(Reason::NoDefence), true);
         }
         kids.sort_by_key(|c| c.dn0);
@@ -1331,12 +1328,192 @@ impl Solver {
         }
         (
             Eval::Children(Rc::new(RefCell::new(Kids {
+                and_pending,
                 list: kids,
                 pending: vec![],
                 counter_pending,
             }))),
             true,
         )
+    }
+
+    fn classify_defences(
+        &mut self,
+        b: &mut Board,
+        pending: &mut AndPending,
+        count: usize,
+        early: bool,
+    ) -> (Vec<Child>, bool) {
+        let a = self.att;
+        let d = a.opp();
+        let fours = b.four_bits(d);
+        let alt = &mut pending.alt;
+        let line = alt[0].0.clone();
+        let inherited = &pending.inherited;
+        let mut kids = Vec::new();
+        let count = count.min(pending.moves.len());
+        let mut witnesses = Vec::new();
+        for dd in pending.moves.drain(..count) {
+            let counter4 = crate::vcf::zone_contains(&fours, dd)
+                || flags4(b, dd, d).iter().any(|&f| f & FOUR != 0);
+            let outside = !counter4 && !self.no_fast
+                && alt.iter().any(|(_, zone)| !crate::vcf::zone_contains(zone, dd));
+            if outside && !dbg_env().check_fast {
+                self.stats.line_fast += 1;
+                self.stats.defence_prefiltered += 1;
+                continue;
+            }
+            self.stats.defence_classified += 1;
+            if !self.legal(b, dd, d) {
+                continue;
+            }
+            let flags4_before = flags4(b, dd, d);
+            b.play(dd, d);
+            // 四ノビ dd とその止め点が、元の手順の影響範囲の外にあるか(脅しが続く=無駄な四ノビ)
+            let idle_four = flags4_before.iter().any(|&f| f & FOUR != 0) && {
+                let mut st = crate::board::bits_iter(b.five_bits(d));
+                match (st.next(), st.next()) {
+                    (Some(stop), None) => {
+                        !crate::vcf::zone_contains(&alt[0].1, dd)
+                            && !crate::vcf::zone_contains(&alt[0].1, stop)
+                    }
+                    _ => false,
+                }
+            };
+            // まず既知の手順(元の手順と、他の受けで見つかった別手順)が通るかを再生だけで確かめ、
+            // だめなら探索する
+            let n0 = self.vcf.nodes;
+            // 受けが防御側の四なら必ず再生で確かめる(攻め側は止めないといけない)
+            let mut refuted = alt.iter().any(|(l, _)| self.vcf.follow_line(b, a, l));
+            assert!(!outside || refuted, "defence {dd} outside the influence zone broke a VCF line");
+            if !refuted {
+                if let Some(line) = inherited.as_ref().and_then(|lines| {
+                    let i = lines.binary_search_by_key(&(dd as u8), |(mv, _)| *mv).ok()?;
+                    Some(&lines[i].1)
+                }) {
+                    // 四ノビと止めで合法性や応手が変わるので、実盤面で再生した結果だけを使う。
+                    if self.vcf.follow_line(b, a, line) {
+                        self.defence_witness_hits += 1;
+                        witnesses.push((dd as u8, line.clone()));
+                        refuted = true;
+                    }
+                }
+            }
+            let mut unsure = false;
+            if !refuted {
+                let mut r2 = self.vcf(b, a, self.opt.defence_vcf_budget);
+                // Spend extra work on ordinary replies still unresolved after a cheap VCF search.
+                // Keep the budget across batches of this AND node.
+                if !early && !counter4 && matches!(r2, VcfResult::Unknown) {
+                    let mut tried = self.opt.defence_vcf_budget;
+                    for factor in [4, 16, 64, 256] {
+                        let budget = self.opt.defence_vcf_budget.max(1).saturating_mul(factor)
+                            .min(self.defence_retry)
+                            .min(pending.retry_left);
+                        if budget <= tried || self.aborted.is_some() {
+                            break;
+                        }
+                        tried = budget;
+                        let before = self.vcf.nodes;
+                        r2 = self.vcf(b, a, budget);
+                        let spent = (self.vcf.nodes - before).min(u64::from(u32::MAX)) as u32;
+                        pending.retry_left = pending.retry_left.saturating_sub(spent);
+                        if !matches!(r2, VcfResult::Unknown) || budget >= self.defence_retry {
+                            break;
+                        }
+                    }
+                }
+                unsure = matches!(r2, VcfResult::Unknown);
+                if let VcfResult::Found(l2) = r2 {
+                    refuted = true;
+                    if self.reuse_defence_vcf {
+                        witnesses.push((dd as u8, l2.clone()));
+                    }
+                    if alt.len() < 4 {
+                        // l2 はこの受け dd がある局面で見つかった手順。dd に依存しうる(例: 白石が黒の
+                        // 三三を解いて着手を合法にする)ので、dd のない局面でも通る場合だけ近道に使う
+                        b.undo();
+                        let ok_here = self.vcf.follow_line(b, a, &l2);
+                        let z = if ok_here {
+                            line_influence_mut(b, a, &l2)
+                        } else {
+                            [u64::MAX; 4] // 近道には使わない(再生だけ)
+                        };
+                        b.play(dd, d);
+                        alt.push((l2, z));
+                    }
+                }
+            }
+            self.stats.site_nodes[4] += self.vcf.nodes - n0;
+            // 受けた後に攻め側に残る火力(§5.4.1)。小さいほど良い受けなので先に試す(§5.4.3)
+            let fire = if refuted || early { 0 } else { firepower(b, a) };
+            b.undo();
+            if refuted {
+                continue; // その受けは攻め側のVCFで負ける
+            }
+            if early {
+                return (kids, true); // 生き残る受けがある(上限の葉なので攻め側は続けられない)
+            }
+            let counter = counter4;
+            if counter {
+                self.stats.and_four_kids += 1;
+            }
+            kids.push(Child {
+                idle: counter && idle_four,
+                four: counter,
+                mv: dd as u8,
+                kind: None,
+                // 受けた後に攻め側の火力が小さいほど勝ち切りにくい(§5.4.3: |D|×(1+K/(1+S)))
+                // 予算切れで判定できなかった受けは、実は攻め側のVCFで負けることが多い。
+                // 読み切った本物の受けより軽く数えて、AND節点の証明数を水増ししない
+                pn0: if unsure {
+                    1
+                } else if self.k_def == 0 {
+                    self.def_w
+                } else {
+                    self.def_w + self.k_def / (1 + fire / 4)
+                },
+                dn0: if unsure {
+                    30
+                } else if counter {
+                    1
+                } else if self.order_defence {
+                    defence_dn(b, a, dd, flags4_before, &line, fire)
+                } else {
+                    (1 + fire / 8).min(30)
+                },
+            });
+        }
+        let key = b.key(d);
+        if self.alt_inherit {
+            if self.and_alts.len() >= EVAL_CACHE_MAX {
+                self.and_alts.clear();
+            }
+            self.and_alts
+                .insert(key, Rc::new(alt.iter().map(|(l, _)| l.clone()).collect()));
+        }
+        if !witnesses.is_empty() {
+            if self.defence_witnesses.len() >= self.witness_cap {
+                self.defence_witnesses.clear();
+            }
+            let stored = Rc::make_mut(self.defence_witnesses.entry(key).or_default());
+            stored.extend(witnesses);
+            stored.sort_unstable_by_key(|(mv, _)| *mv);
+        }
+        (kids, false)
+    }
+
+    fn classify_and_batch(&mut self, b: &mut Board, kids: &RefCell<Kids>, count: usize) {
+        let mut kids = kids.borrow_mut();
+        if let Some(mut pending) = kids.and_pending.take() {
+            let (mut batch, _) = self.classify_defences(b, &mut pending, count, false);
+            self.stats.and_kids += batch.len() as u64;
+            batch.sort_by_key(|c| c.dn0);
+            kids.list.extend(batch);
+            if !pending.moves.is_empty() {
+                kids.and_pending = Some(pending);
+            }
+        }
     }
 
     /// 経路上の「四ノビ F → 止め B」の組のうち、盤上にそのままあるものの石(VCF の shift 用)。
@@ -1443,6 +1620,12 @@ impl Solver {
         if b.get(f) != crate::board::cell_of(d) || b.get(bb) != crate::board::cell_of(a) {
             return false;
         }
+        // 四ノビ前の局面 + mv が証明済みでなければ継承できない(盤を戻す前に確かめる。ほとんどがここで終わる)
+        if !self.tt.is_proven_key(
+            b.key_after(mv, d, a) ^ Board::zobrist_stone(d, f) ^ Board::zobrist_stone(a, bb),
+        ) {
+            return false;
+        }
         b.undo();
         let is_four = crate::board::bits_iter(b.five_bits(d)).any(|p| p == bb);
         b.undo();
@@ -1488,18 +1671,13 @@ impl Solver {
             return None;
         }
         let pk = b.key(d) ^ Board::zobrist_stone(d, f) ^ Board::zobrist_stone(a, bb);
-        if !self.measure4 && !self.defence_witnesses.contains_key(&pk) {
+        if !self.measure4 && !self.defence_witnesses.contains_key(&pk)
+            && !self.and_alts.contains_key(&pk) && !self.evals.contains_key(&pk)
+        {
             return None;
         }
-        b.undo();
-        let is_four = crate::board::bits_iter(b.five_bits(d)).any(|p| p == bb);
-        b.play(bb, a);
-        is_four.then_some(pk)
-    }
-
-    /// 防御手の超集合 D(§5.3-2): VCF関連点を通る4本の線上 ±5 の空点 ∪ 防御側が四を作れる点。
-    fn defence_superset(&self, b: &Board, line: &VcfLine) -> Vec<usize> {
-        defence_superset_of(b, self.att, line)
+        // B が F の四を止めた手か(B を除いた盤で B が防御側の五の点か)。盤は動かさずに調べる
+        b.five_if_vacant(bb, d).then_some(pk)
     }
 
     // ---- df-pn+ 本体(§5.4.5) ----
@@ -1636,11 +1814,11 @@ impl Solver {
                     };
                     select(i, value.unwrap_or((c.pn0, dn0)));
                 }
-                (k.list.len(), !k.pending.is_empty())
+                (k.list.len(), !k.pending.is_empty() || k.and_pending.is_some())
             };
             // 未分類候補の束(仮想の子)
             if rest {
-                select(rest_idx, (self.rest_pn, 1));
+                select(rest_idx, if or { (self.rest_pn, 1) } else { (1, 30) });
             }
             debug_assert!(rest_idx > 0 || rest || !or);
             let (mut pn, mut dn) = if or { (smallest, sum) } else { (sum, smallest) };
@@ -1662,6 +1840,9 @@ impl Solver {
                 self.stats.max_dn = dn;
             }
             if pn >= th_pn || dn >= th_dn || self.aborted.is_some() {
+                if !or && dn == 0 && rest {
+                    self.stats.deferred_defences_refuted += 1;
+                }
                 let work = (self.stats.nodes - n0).min(u32::MAX as u64) as u32;
                 let independent = if dn == 0 && can_keep_refutation && self.aborted.is_none() {
                     let k = kids.borrow();
@@ -1715,7 +1896,11 @@ impl Solver {
                 (cpn, cdn)
             };
             if best == rest_idx {
-                self.classify_batch(b, &kids, BATCH);
+                if or {
+                    self.classify_batch(b, &kids, BATCH);
+                } else {
+                    self.classify_and_batch(b, &kids, DEFENCE_BATCH);
+                }
                 continue;
             }
             let (mv, kind) = {
@@ -1901,6 +2086,9 @@ impl Solver {
             Eval::Proven(Reason::Win(f)) => Some(AndProof::Win(f)),
             Eval::Proven(_) => Some(AndProof::Replies(Vec::new().into())),
             Eval::Children(kids) => {
+                if kids.borrow().and_pending.is_some() || kids.borrow().counter_pending {
+                    return None;
+                }
                 let list = kids.borrow().list.clone();
                 let mut v = Vec::new();
                 for c in list {
@@ -1980,6 +2168,7 @@ impl Solver {
             Eval::Proven(_) => true,
             Eval::Disproven { .. } => false,
             Eval::Children(kids) => {
+                self.classify_and_batch(b, &kids, usize::MAX);
                 let list = kids.borrow().list.clone();
                 let mut all = true;
                 for c in list {
@@ -2082,7 +2271,10 @@ impl Solver {
     pub fn debug_and_children(&mut self, b: &mut Board) -> Option<Vec<usize>> {
         let key = b.key(self.att.opp());
         match self.evaluate(b, false, key) {
-            Eval::Children(k) => Some(k.borrow().list.iter().map(|c| c.mv as usize).collect()),
+            Eval::Children(k) => {
+                self.classify_and_batch(b, &k, usize::MAX);
+                Some(k.borrow().list.iter().map(|c| c.mv as usize).collect())
+            }
             Eval::Proven(_) => Some(vec![]),
             Eval::Disproven { .. } => None,
         }
@@ -2253,6 +2445,7 @@ impl Solver {
             Eval::Disproven { .. } => None,
             Eval::Children(kids) => {
                 let mut v = Vec::new();
+                self.classify_and_batch(b, &kids, usize::MAX);
                 let list = kids.borrow().list.clone();
                 for c in list.iter() {
                     b.play(c.mv as usize, d);
@@ -2290,6 +2483,7 @@ fn pending_counter_blocks_and_proof_until_checked() {
         solver.evals.insert(
             key,
             Eval::Children(Rc::new(RefCell::new(Kids {
+                and_pending: None,
                 list: Vec::new(),
                 pending: Vec::new(),
                 counter_pending: true,
@@ -2302,6 +2496,7 @@ fn pending_counter_blocks_and_proof_until_checked() {
     solver.evals.insert(
         key,
         Eval::Children(Rc::new(RefCell::new(Kids {
+            and_pending: None,
             list: Vec::new(),
             pending: Vec::new(),
             counter_pending: true,
@@ -2318,18 +2513,34 @@ fn pending_counter_blocks_and_proof_until_checked() {
 /// 防御手の超集合 D(§5.3-2): VCF関連点を通る4本の線上 ±5 の空点 ∪ 防御側が四を作れる点
 /// ∪ 禁手が関わる点。
 pub(crate) fn defence_superset_of(b: &Board, att: Color, line: &VcfLine) -> Vec<usize> {
+    defence_superset_with(b, att, line, &forbidden_closure(b, att, line))
+}
+
+/// defence_superset_of の、forbidden_closure を計算済みの版。
+fn defence_superset_with(b: &Board, att: Color, line: &VcfLine, closure: &[usize]) -> Vec<usize> {
     let g = geom();
     let mut mark = b.four_bits(att.opp());
     for r in line.relevant_points() {
         crate::vcf::or_zone(&mut mark, &g.near5[r]);
     }
-    for q in forbidden_closure(b, att, line) {
+    for &q in closure {
         mark[q >> 6] |= 1 << (q & 63);
     }
     crate::board::bits_iter(mark).filter(|&p| b.is_empty(p)).collect()
 }
 
 pub fn line_influence(b: &Board, a: Color, line: &VcfLine) -> crate::vcf::Zone {
+    line_influence_with(b, a, line, &forbidden_closure(b, a, line))
+}
+
+/// line_influence の探索用: 禁手の依存範囲を、盤を複製せずに b の上で打って戻して求める。
+fn line_influence_mut(b: &mut Board, a: Color, line: &VcfLine) -> crate::vcf::Zone {
+    let closure = forbidden_closure_mut(b, a, line);
+    line_influence_with(b, a, line, &closure)
+}
+
+/// line_influence の、forbidden_closure を計算済みの版。
+fn line_influence_with(b: &Board, a: Color, line: &VcfLine, closure: &[usize]) -> crate::vcf::Zone {
     let g = geom();
     let mut z = [0u64; 4];
     let set = |q: usize, z: &mut crate::vcf::Zone| z[q >> 6] |= 1 << (q & 63);
@@ -2337,7 +2548,7 @@ pub fn line_influence(b: &Board, a: Color, line: &VcfLine) -> crate::vcf::Zone {
         set(p, &mut z);
     }
     // 黒の禁手が絡む点は、三の達四点の禁手性を通じて2段先の石まで影響する
-    for q in forbidden_closure(b, a, line) {
+    for &q in closure {
         set(q, &mut z);
     }
     // 各止め点の時点で盤上にある石だけで数える(後の手の石はまだ無い)
@@ -2365,9 +2576,8 @@ pub fn line_influence(b: &Board, a: Color, line: &VcfLine) -> crate::vcf::Zone {
             }
             let len = g.line_len[l as usize] as i32;
             for st in (pos as i32 - 4).max(0)..=(pos as i32).min(len - 5) {
-                let cells: Vec<usize> = (st..st + 5)
-                    .map(|i| g.line_cells[l as usize][i as usize] as usize)
-                    .collect();
+                let cells: [usize; 5] =
+                    std::array::from_fn(|i| g.line_cells[l as usize][st as usize + i] as usize);
                 let has_a = cells.iter().any(|&q| is_a(q));
                 let nd = cells.iter().filter(|&&q| q != s && is_d(q)).count();
                 if !has_a && nd >= 2 {
@@ -2392,20 +2602,29 @@ pub fn line_influence(b: &Board, a: Color, line: &VcfLine) -> crate::vcf::Zone {
 /// 手順の中で黒の禁手判定が関わる点(禁手で止められない止め点、禁手の候補になった黒の着手)。
 /// 禁手は「三の達四点が禁手かどうか」で再帰するので、相手の石1つがこれらの点を通る線の外からでも
 /// 結果を変えうる(例: 黒の受けが、白の止め点の三三を構成する三の達四点の禁手を解く)。
-fn forbidden_sensitive(b: &Board, a: Color, line: &VcfLine) -> Vec<usize> {
+fn forbidden_sensitive_needed(a: Color, line: &VcfLine) -> bool {
+    matches!(line.finish, Finish::ForbiddenStop(_)) || (a == Color::Black && !line.moves.is_empty())
+}
+
+/// forbidden_sensitive を b の上で手順を打って戻して求める(b は元に戻る)。
+fn forbidden_sensitive_mut(b: &mut Board, a: Color, line: &VcfLine) -> Vec<usize> {
     let mut v = Vec::new();
-    let needs = matches!(line.finish, Finish::ForbiddenStop(_))
-        || (a == Color::Black && !line.moves.is_empty());
-    if !needs {
+    if !forbidden_sensitive_needed(a, line) {
         return v;
     }
-    let mut bb = b.clone();
-    for (i, &m) in line.moves.iter().enumerate() {
-        let c = if i % 2 == 0 { a } else { a.opp() };
-        if c == Color::Black && crate::forbidden::may_be_forbidden(&bb, m) {
-            v.push(m);
+    // 黒の着手だけを調べればよい。黒の禁手候補を見るのは黒が手順で打つ点だけ
+    let black_moves = a == Color::Black || line.moves.len() >= 2;
+    if black_moves {
+        for (i, &m) in line.moves.iter().enumerate() {
+            let c = if i % 2 == 0 { a } else { a.opp() };
+            if c == Color::Black && crate::forbidden::may_be_forbidden(b, m) {
+                v.push(m);
+            }
+            b.play(m, c);
         }
-        bb.play(m, c);
+        for _ in 0..line.moves.len() {
+            b.undo();
+        }
     }
     if let Finish::ForbiddenStop(s) = line.finish {
         v.push(s);
@@ -2415,7 +2634,16 @@ fn forbidden_sensitive(b: &Board, a: Color, line: &VcfLine) -> Vec<usize> {
 
 /// forbidden_sensitive の各点から、線上 ±5 を2段たどった点の集合(禁手性の依存範囲の上位集合)。
 fn forbidden_closure(b: &Board, a: Color, line: &VcfLine) -> Vec<usize> {
-    let sens = forbidden_sensitive(b, a, line);
+    if !forbidden_sensitive_needed(a, line) {
+        return Vec::new();
+    }
+    let mut bb = b.clone();
+    forbidden_closure_mut(&mut bb, a, line)
+}
+
+/// forbidden_closure を、盤を複製せずに b の上で求める(b は元に戻る)。
+fn forbidden_closure_mut(b: &mut Board, a: Color, line: &VcfLine) -> Vec<usize> {
+    let sens = forbidden_sensitive_mut(b, a, line);
     if sens.is_empty() {
         return Vec::new();
     }
@@ -2457,31 +2685,30 @@ fn fire_after_play(b: &mut Board, a: Color, m: usize) -> u32 {
 /// 局面の攻め側 a の火力 P(§5.4.1 の簡易版): 四を打てる点・三を打てる点の数から、防御側の反撃力を引く。
 pub(crate) fn firepower(b: &Board, a: Color) -> u32 {
     let d = a.opp();
-    let mut n4 = 0i32;
-    let mut n3 = 0i32;
-    let mut o = 0i32;
-    for p in 0..CELLS {
-        if !b.is_empty(p) {
-            continue;
-        }
-        let fa = flags4(b, p, a);
-        let fd = flags4(b, p, d);
-        let any_a = fa[0] | fa[1] | fa[2] | fa[3];
-        let any_d = fd[0] | fd[1] | fd[2] | fd[3];
-        let dirs = fa.iter().filter(|&&x| x & (FOUR | THREE) != 0).count() as i32;
-        if any_a & FOUR != 0 {
-            n4 += 1;
-        }
-        if any_a & THREE != 0 {
-            n3 += 1;
-        }
-        if dirs >= 2 {
-            n3 += 4; // 連携点(四三・三三など)
-        }
-        if any_d & (FOUR | THREE) != 0 {
-            o += 1;
+    let g = geom();
+    // 点の集合: 四を打てる点・三を打てる点・四か三の方向が1つ以上/2つ以上の点・相手の四か三の点
+    let [mut four, mut three, mut one, mut two, mut opp] = [[0u64; 4]; 5];
+    for l in 0..crate::geom::NUM_LINES {
+        let [a4, a3] = b.line_four_three(l, a);
+        let [d4, d3] = b.line_four_three(l, d);
+        let mut m = a4 | a3 | d4 | d3;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let q = g.line_cells[l][i] as usize;
+            let (w, s) = (q >> 6, q & 63);
+            let bit = |x: u16| ((x >> i) as u64 & 1) << s;
+            four[w] |= bit(a4);
+            three[w] |= bit(a3);
+            two[w] |= one[w] & bit(a4 | a3);
+            one[w] |= bit(a4 | a3);
+            opp[w] |= bit(d4 | d3);
         }
     }
+    let count = |z: &[u64; 4]| z.iter().map(|w| w.count_ones() as i32).sum::<i32>();
+    let n4 = count(&four);
+    let n3 = count(&three) + 4 * count(&two); // 連携点(四三・三三など)は4点分を足す
+    let o = count(&opp);
     (10 * n4 + 6 * n3 - 4 * o).max(0) as u32
 }
 

@@ -71,8 +71,8 @@ pub fn five_points_near(b: &Board, p: usize, c: Color, out: &mut Vec<usize>) {
 
 /// VCF不詰の局面の表(直接写像, 衝突したら上書き)。全消去しないので長い探索でも結果を失いにくい。
 pub struct NoVcfTable {
-    keys: Vec<u64>,
-    zones: Vec<Zone>,
+    /// [キー, 領域4語]。同じ項目のキーと領域を隣に置き、当たったときのキャッシュミスを1回にする
+    t: Vec<[u64; 5]>,
     mask: usize,
     pub len: usize,
 }
@@ -87,8 +87,7 @@ impl NoVcfTable {
     pub fn new(log2: u8) -> Self {
         let n = 1usize << log2;
         NoVcfTable {
-            keys: vec![0; n],
-            zones: vec![[0; 4]; n],
+            t: vec![[0; 5]; n],
             mask: n - 1,
             len: 0,
         }
@@ -100,17 +99,17 @@ impl NoVcfTable {
     }
     #[inline]
     pub fn get(&self, key: u64) -> Option<Zone> {
-        let i = self.slot(key);
-        (self.keys[i] == key && key != 0).then(|| self.zones[i])
+        let [k, z @ ..] = &self.t[self.slot(key)];
+        (*k == key && key != 0).then_some(*z)
     }
     #[inline]
     pub fn insert(&mut self, key: u64, z: Zone) {
         let i = self.slot(key);
-        if self.keys[i] == 0 {
+        let e = &mut self.t[i];
+        if e[0] == 0 {
             self.len += 1;
         }
-        self.keys[i] = key;
-        self.zones[i] = z;
+        *e = [key, z[0], z[1], z[2], z[3]];
     }
 }
 
@@ -137,7 +136,7 @@ fn lines5(p: usize) -> &'static Zone {
 
 /// 線1本の関連領域(線上の位置のマスク)。
 #[inline]
-fn line_zone(a: u16, o: u16, len: u32) -> u16 {
+pub(crate) fn line_zone(a: u16, o: u16, len: u32) -> u16 {
     // 各ビットで、その位置から始まる5マス窓が石数の閾値に達したかを並列に判定する。
     let (mut a1, mut a2) = (a, 0);
     let (mut o1, mut o2, mut o3) = (o, 0, 0);
@@ -208,8 +207,8 @@ pub fn zone_of(b: &Board, att: Color) -> Zone {
 /// 線ごとの寄与(線上の位置のマスク)と、点ごとの「寄与している線の数」を持ち、
 /// 変わった線の分だけ足し引きして、盤全体の領域を更新する。結果は zone_of と同じ集合。
 pub struct ZoneCache {
-    /// [攻め側の色][線] → (自石, 相手石, その線の寄与マスク)
-    e: Box<[[(u16, u16, u16); crate::geom::NUM_LINES]; 2]>,
+    /// [攻め側の色][線] → その線の寄与マスク
+    e: Box<[[u16; crate::geom::NUM_LINES]; 2]>,
     /// [攻め側の色][点] → 寄与している線の数
     cnt: Box<[[u8; crate::geom::CELLS]; 2]>,
     z: [Zone; 2],
@@ -220,7 +219,7 @@ pub struct ZoneCache {
 impl Default for ZoneCache {
     fn default() -> Self {
         ZoneCache {
-            e: Box::new([[(0, 0, 0); crate::geom::NUM_LINES]; 2]),
+            e: Box::new([[0; crate::geom::NUM_LINES]; 2]),
             cnt: Box::new([[0; crate::geom::CELLS]; 2]),
             z: [[0; 4]; 2],
             last_id: [0; 2],
@@ -232,23 +231,13 @@ impl Default for ZoneCache {
 impl ZoneCache {
     #[inline]
     fn update_line(&mut self, b: &Board, att: Color, ci: usize, l: usize) {
-        let [bb, wb] = b.line_bits(l);
-        let (a, o) = match att {
-            Color::Black => (bb, wb),
-            Color::White => (wb, bb),
-        };
-        let ent = self.e[ci][l];
-        if ent.0 == a && ent.1 == o {
+        let m = b.line_zone_mask(l, att);
+        let old = self.e[ci][l];
+        if old == m {
             return;
         }
+        self.e[ci][l] = m;
         let g = crate::geom::geom();
-        let m = if a.count_ones() >= 2 || o.count_ones() >= 3 {
-            line_zone(a, o, g.line_len[l] as u32)
-        } else {
-            0
-        };
-        self.e[ci][l] = (a, o, m);
-        let old = ent.2;
         let (mut gone, mut came) = (old & !m, m & !old);
         while gone != 0 {
             let i = gone.trailing_zeros() as usize;
@@ -400,6 +389,14 @@ impl Vcf {
         self.search_extra(b, attacker, budget, None)
     }
 
+    /// Share the no-four result with subsequent threat classifications. This
+    /// fast path returns before attack() has a chance to store its zone.
+    pub(crate) fn remember_no_four(&mut self, b: &Board, att: Color, zone: Zone) {
+        if !b.has_four_point(att) && !b.has_five_point(att.opp()) {
+            self.no_vcf.insert(Self::key(b, att), zone);
+        }
+    }
+
     /// `extra` = 直前に置いた攻め側の石(脅しの分類用)。各節点で「その石が無い局面」が
     /// VCF不詰として置換表にあり、かつ石が関連領域の外なら、探索せずに不詰とする。
     pub fn search_extra(
@@ -415,7 +412,7 @@ impl Vcf {
         self.last_zone = None;
         let def = attacker.opp();
         // 攻め側に五の点があれば即勝ち
-        if let Some(p) = five_points_all(b, attacker).into_iter().next() {
+        if let Some(p) = bits_iter(b.five_bits(attacker)).next() {
             return VcfResult::Found(VcfLine {
                 moves: vec![],
                 finish: Finish::Five(p),
@@ -423,7 +420,10 @@ impl Vcf {
         }
         let dfives = five_points_all(b, def);
         if dfives.is_empty() && !b.has_four_point(attacker) {
-            self.last_zone = Some(self.zcache.zone(b, attacker));
+            // last_zone を読むのは脅しの分類(extra あり)でない探索の直後だけ
+            if extra.is_none() {
+                self.last_zone = Some(self.zcache.zone(b, attacker));
+            }
             return VcfResult::NotFound; // 四を打てる点がない
         }
         let mut path = Vec::new();
@@ -682,10 +682,10 @@ impl Vcf {
         let mut stops = Vec::with_capacity(4);
         let mut i = 0;
         loop {
-            if let Some(p) = five_points_all(b, att).first() {
+            if let Some(p) = bits_iter(b.five_bits(att)).next() {
                 result = Some(VcfLine {
                     moves: line.moves[..i].to_vec(),
-                    finish: Finish::Five(*p),
+                    finish: Finish::Five(p),
                 });
                 break;
             }
@@ -693,10 +693,12 @@ impl Vcf {
                 break;
             }
             let m = line.moves[i];
-            let dfives = five_points_all(b, def);
+            // 防御側の五の点(数と、1つならその点。毎回 Vec を作らない)
+            let dbits = b.five_bits(def);
+            let dcount: u32 = dbits.iter().map(|w| w.count_ones()).sum();
             if !b.is_empty(m)
-                || dfives.len() >= 2
-                || (dfives.len() == 1 && dfives[0] != m)
+                || dcount >= 2
+                || (dcount == 1 && bits_iter(dbits).next() != Some(m))
                 || !flags4(b, m, att).iter().any(|&f| f & FOUR != 0)
                 || !self.legal(b, m, att)
             {

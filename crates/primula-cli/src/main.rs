@@ -1,4 +1,5 @@
 use primula_engine::renju_core::{Board, Coord, Game, PlayContext, Position, RuleSpec, Stone};
+mod run_history;
 use primula_engine::vcf::{Finish, VcfResult};
 use primula_engine::defopt::{optimize_defence, DefOptOptions, Line};
 use primula_engine::respond::{respond, RespondOptions, RespondStatus};
@@ -6,7 +7,8 @@ use primula_engine::{solve_vcf, solve_vct, SolveOptions, ThreatKind, VctStatus};
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    process::ExitCode,
+    io::{Read, Write},
+    process::{Command, ExitCode, Stdio},
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
 };
@@ -145,6 +147,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<Value, Strin
             ..SolveOptions::default()
         };
         let mut result = solve_vct(&position, attacker, &opts, cancel());
+        run_history::record(&position, attacker, get("--notation").unwrap_or(""), &result, command)?;
         // 受けの最適化: 証明木の中から、受け側が最も粘る受け(VCF に入るまでが長い・攻めの邪魔をする)を選び直す
         let mut defence = Value::Null;
         if let Some(limit) = get("--optimize-defence") {
@@ -183,6 +186,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<Value, Strin
         return Err("--nodes must be positive".into());
     }
     let label = |p| Coord::from_index(p).expect("engine coordinate").label();
+    let started = std::time::Instant::now();
     let (status, moves, finish) = match solve_vcf(&position, attacker, nodes) {
         VcfResult::Found(line) => {
             primula_engine::verify::replay_vcf(position.board(), attacker, &line)?;
@@ -204,6 +208,8 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<Value, Strin
         VcfResult::NotFound => ("not_found", Vec::new(), Value::Null),
         VcfResult::Unknown => ("unknown", Vec::new(), Value::Null),
     };
+    run_history::record_values(&position, attacker, get("--notation").unwrap_or(""), status,
+        started.elapsed().as_secs_f64() * 1000.0, 0.0, None, command)?;
     Ok(
         json!({ "status": status, "attacker": colour_name(attacker), "moves": moves, "finish": finish }),
     )
@@ -349,7 +355,7 @@ fn play(position: &Position, attacker: Stone, options: &std::collections::BTreeM
         let numbered: Vec<(Coord, usize)> = history.iter().enumerate().map(|(k, &c)| (c, k + 1)).collect();
         print_board(game.position(), &numbered);
         print!("{side} move {}> ", history.len() / 2 + 1);
-        std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+        std::io::stdout().flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
         if stdin.lock().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
             break "quit";
@@ -415,6 +421,19 @@ fn play(position: &Position, attacker: Stone, options: &std::collections::BTreeM
 }
 
 fn main() -> ExitCode {
+    if env::var_os("PRIMULA_CLI_LOG_CHILD").is_none() {
+        let args: Vec<_> = env::args_os().skip(1).collect();
+        if args.first().is_some_and(|arg| matches!(arg.to_str(), Some("solve" | "vcf"))) {
+            return match logged_run(&args) {
+                Ok(0) => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::FAILURE,
+                Err(e) => {
+                    eprintln!("Failed to create search logs: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     let mut args = env::args().skip(1);
     let command = args.next();
     match command.as_deref() {
@@ -437,4 +456,59 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn logged_run(args: &[std::ffi::OsString]) -> Result<i32, Box<dyn std::error::Error>> {
+    let root = env::var_os("VCT_LOG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("data/vct-cli-runs"));
+    fs::create_dir_all(&root)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let dir = root.join(format!("{stamp}-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let mut input = fs::File::create(dir.join("input.txt"))?;
+    writeln!(input, "args={args:?}")?;
+    let mut settings: Vec<_> = env::vars_os()
+        .filter(|(key, _)| key.to_string_lossy().starts_with("VCT_"))
+        .collect();
+    settings.sort_unstable();
+    writeln!(input, "settings={settings:?}")?;
+    for pair in args.windows(2) {
+        if pair[0] == "--cells" {
+            fs::copy(&pair[1], dir.join("input-cells.json"))?;
+        }
+    }
+    let output = fs::File::create(dir.join("result.log"))?;
+    let trace = fs::File::create(dir.join("search-trace.log"))?;
+    let mut child = Command::new(env::current_exe()?)
+        .args(args)
+        .env("PRIMULA_CLI_LOG_CHILD", "1")
+        .env("PRIMULA_CLI_RUN_DIR", &dir)
+        .env("VCT_TRACE", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or("missing stdout")?;
+    let stderr = child.stderr.take().ok_or("missing stderr")?;
+    let out_thread = std::thread::spawn(move || tee(stdout, output, std::io::stdout()));
+    let err_thread = std::thread::spawn(move || tee(stderr, trace, std::io::stderr()));
+    let status = child.wait()?;
+    out_thread.join().map_err(|_| "stdout logging thread failed")??;
+    err_thread.join().map_err(|_| "stderr logging thread failed")??;
+    let code = status.code().unwrap_or(1);
+    fs::write(dir.join("exit-status.txt"), format!("{code}\n"))?;
+    Ok(code)
+}
+
+fn tee(mut source: impl Read, mut file: fs::File, mut display: impl Write) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = source.read(&mut buf)?;
+        if n == 0 { break; }
+        file.write_all(&buf[..n])?;
+        file.flush()?;
+        display.write_all(&buf[..n])?;
+        display.flush()?;
+    }
+    Ok(())
 }

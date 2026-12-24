@@ -338,4 +338,39 @@ mod tests {
             assert_eq!((fw & !(MAYBE3 | CORE3), exw), (ew, eew), "white {s}");
         }
     }
+
+    /// Board が使う性質を、表の全キーで確かめる((1) は今は使っていないが、表の健全性として残す):
+    /// (1) 空点を塞いでも(相手が石を置いても)フラグのビットは増えない(0 は 0 のまま)
+    /// (2) 中心以外の自石が1個以下ならフラグは 0
+    /// (3) FIVE は「中心に置いた連の長さが 5(黒)/ 5 以上(白)」と同じ(Board::five_points_if のビット演算)
+    #[test]
+    fn table_properties_used_by_board() {
+        let t = tables();
+        let mut pw = [1usize; W];
+        for i in 1..W {
+            pw[i] = pw[i - 1] * 3;
+        }
+        for (own, blk) in (0u32..2048).flat_map(|o| (0u32..2048).map(move |b| (o, b))) {
+            if own & blk != 0 || (own | blk) & (1 << C) != 0 {
+                continue;
+            }
+            let key = key3(&t.p3, own, blk) as usize;
+            for c in 0..2 {
+                let f = t.t[c][key];
+                if own.count_ones() <= 1 {
+                    assert_eq!(f, 0, "few stones c={c} own={own:011b} blk={blk:011b}");
+                }
+                for j in 0..W {
+                    if j != C && (own | blk) & (1 << j) == 0 {
+                        let g = t.t[c][key + 2 * pw[j]];
+                        assert_eq!(g & !f, 0, "monotone c={c} own={own:011b} blk={blk:011b} j={j}");
+                    }
+                }
+                let x = own | (1 << C);
+                let run = (!(x >> C)).trailing_zeros() + (!(x << (31 - C))).leading_zeros() - 1;
+                let five = if c == 0 { run == 5 } else { run >= 5 };
+                assert_eq!(f & FIVE != 0, five, "five c={c} own={own:011b}");
+            }
+        }
+    }
 }

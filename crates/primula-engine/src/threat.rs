@@ -3,7 +3,7 @@
 //! 脅し = 四、またはパスを仮定すると攻め側にVCFがある手。ラベルは表示と初期値用。
 
 use crate::board::{bits_iter, Board, Color};
-use crate::geom::{geom, xy, CELLS, NO_LINE};
+use crate::geom::geom;
 use crate::pattern::{flags4, FOUR, STRAIGHT_FOUR, THREE};
 use crate::vcf::{Finish, Vcf, VcfLine, VcfResult};
 
@@ -38,36 +38,18 @@ pub enum Classified {
 /// 攻め手の候補集合 C(§5.2-1): 攻め側の石から同一線上で距離4以内 ∪ 全石からチェビシェフ距離2以内の空点。
 pub fn candidates(b: &Board, att: Color) -> Vec<usize> {
     let g = geom();
-    let mut mark = [false; CELLS];
+    let mut mark = [0; 4];
+    let mut occupied = [0; 4];
     let own = crate::board::cell_of(att);
     for &h in b.history() {
         let s = h as usize;
-        let (x, y) = xy(s);
-        for dy in -2..=2 {
-            for dx in -2..=2 {
-                let (nx, ny) = (x + dx, y + dy);
-                if crate::geom::on_board(nx, ny) {
-                    mark[crate::geom::idx(nx, ny)] = true;
-                }
-            }
-        }
+        occupied[s >> 6] |= 1 << (s & 63);
+        crate::vcf::or_zone(&mut mark, &g.near2[s]);
         if b.get(s) == own {
-            for d in 0..4 {
-                let (l, pos) = g.line_of[s][d];
-                if l == NO_LINE {
-                    continue;
-                }
-                let len = g.line_len[l as usize] as i32;
-                for k in -4i32..=4 {
-                    let i = pos as i32 + k;
-                    if (0..len).contains(&i) {
-                        mark[g.line_cells[l as usize][i as usize] as usize] = true;
-                    }
-                }
-            }
+            crate::vcf::or_zone(&mut mark, &g.attack_near4[s]);
         }
     }
-    (0..CELLS).filter(|&p| mark[p] && b.is_empty(p)).collect()
+    bits_iter(std::array::from_fn(|i| mark[i] & !occupied[i])).collect()
 }
 
 /// パス後VCF手順からラベルを決める。
@@ -205,6 +187,35 @@ fn open_three_line(
 mod tests {
     use super::*;
     use crate::geom::idx;
+
+    #[test]
+    fn candidate_masks_preserve_board_edges_and_short_diagonals() {
+        let g = geom();
+        let mut b = Board::new();
+        for p in 0..crate::geom::CELLS {
+            b.play(p, Color::Black);
+            let (px, py) = crate::geom::xy(p);
+            for att in [Color::Black, Color::White] {
+                let actual = candidates(&b, att);
+                let expected: Vec<_> = (0..crate::geom::CELLS)
+                    .filter(|&q| {
+                        let (qx, qy) = crate::geom::xy(q);
+                        let nearby = (px - qx).abs().max((py - qy).abs()) <= 2;
+                        let aligned = g.line_of[p].iter().zip(g.line_of[q]).any(
+                            |(&(line, pos), (other_line, other_pos))| {
+                                line != crate::geom::NO_LINE
+                                    && line == other_line
+                                    && pos.abs_diff(other_pos) <= 4
+                            },
+                        );
+                        q != p && (nearby || (att == Color::Black && aligned))
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+            b.undo();
+        }
+    }
 
     #[test]
     fn open_three_is_classified_without_vcf_budget() {
