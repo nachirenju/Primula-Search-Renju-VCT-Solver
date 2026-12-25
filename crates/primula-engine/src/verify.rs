@@ -460,14 +460,16 @@ impl Verifier {
             return Err(Self::err(b, ABORT_MSG.into()));
         }
         let (a, d) = (self.attacker, self.attacker.other());
-        let dw = winning_points(b, d);
-        if dw.len() > 1 {
-            return Err(Self::err(b, "attacker faces two defender fours".into()));
-        }
         match proof {
+            // 相手の四を無視していないかは replay_vcf が各手で調べる。
+            // すぐ五を打てるなら、相手の五の点がいくつあっても攻め側の勝ち
             OrProof::Vcf(l) => replay_vcf(b, a, l).map_err(|e| Self::err(b, e)),
             OrProof::Move { mv, replies, .. } => {
                 let c = coord(*mv);
+                let dw = winning_points(b, d);
+                if dw.len() > 1 {
+                    return Err(Self::err(b, "attacker faces two defender fours".into()));
+                }
                 if dw.len() == 1 && dw[0] != c {
                     return Err(Self::err(
                         b,

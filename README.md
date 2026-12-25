@@ -21,7 +21,7 @@ vct play --notation h8h9i8g9j8f9k8a1
 vct solve --cells position.json --side white --time 5
 ```
 
-- `solve` は VCT を探索します。`--time` は制限時間（秒）、`--first J12` は初手の指定です。
+- `solve` は VCT を探索します。`--time` は制限時間（秒）、`--first J12` は初手の指定です（その手から勝てるかの判定用。`proven` の手順は必ず指定した手から始まり、他の手からの勝ちは使いません）。`not_found` は指定した手からの詰みが見つからなかったという意味で、不詰の証明ではありません。
 - `solve --optimize-defence 20` は、勝ちを証明した後に受けを最適化します（VCF に入るまでが長く、攻めを妨げる受けを選び直します）。結果の `defence` に最適化前後の比較が入り、`line` は最適化後の手順です。時間内に終わらなければ元の手順のままです。
 - `respond` は応手を返します。`--solution` に解答手順、`--history` に途中手順（攻め側から交互）を渡すと、最後の攻め手に対する受けの手を `reply` に返します。`status` は `five`・`illegal`・`missed_block`・`not_threat`・`book`・`forced`・`winning`・`refuted`・`unknown` のいずれかです。
 - `play` は問題として解く対話モードです。攻め側の手を座標で入力するとエンジンが受けます。`undo` で一手戻し、`giveup` で解答表示、`quit` で終了します。`--solution` を省くと先に解いて受けを最適化した手順を使います。

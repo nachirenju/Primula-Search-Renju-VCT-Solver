@@ -58,7 +58,8 @@ pub struct SolveOptions {
     pub verify: bool,
     /// 1+ε trick の ε(§5.4.5)
     pub epsilon: f32,
-    /// 初手を限定する(既知の初手の検証用)。None なら全候補。
+    /// 初手を限定する(指定した手から勝てるかの判定用)。None なら全候補。
+    /// 証明は必ずこの中の手から始まる。局面に別の手からの五や VCF があっても、それは使わない。
     pub root_moves: Option<Vec<usize>>,
     /// 高速判定モード(二段構えの第1段)。Some なら枝刈りする(証明にはならない)。
     pub heuristic: Option<Heuristic>,
@@ -764,10 +765,21 @@ impl Solver {
             self.stats.or_forced_vcf[2] += 1;
             self.stats.or_forced_vcf[3] += self.vcf.nodes - n0;
         }
-        if let VcfResult::Found(l) = r0 {
-            return Eval::Proven(Reason::Vcf(l));
+        // 根で初手が限定されているときは、指定手から始まる五・VCF だけを証明に使う。
+        // 他の手から始まる VCF があっても、下で指定手を子として読む。
+        let roots = if b.key(a) == self.root_key { self.opt.root_moves.clone() } else { None };
+        if let Some(r) = &roots {
+            let fives = b.five_bits(a);
+            if let Some(&p) = r.iter().find(|&&p| crate::vcf::zone_contains(&fives, p)) {
+                return Eval::Proven(Reason::Vcf(VcfLine { moves: vec![], finish: Finish::Five(p) }));
+            }
         }
-        let dfives = five_points_all(b, d);
+        if let VcfResult::Found(l) = &r0 {
+            if roots.as_ref().is_none_or(|r| first_vcf_attack(l).is_some_and(|m| r.contains(&m))) {
+                return Eval::Proven(Reason::Vcf(l.clone()));
+            }
+        }
+        let mut dfives = five_points_all(b, d);
         if dfives.len() >= 2 {
             return Eval::Disproven { independent: matches!(r0, VcfResult::NotFound) };
         }
@@ -776,14 +788,16 @@ impl Solver {
             self.vcf.remember_no_four(b, a, zone);
         }
         let cands = if dfives.len() == 1 {
+            // 相手の四を止めない指定手は候補にならない
+            if let Some(r) = &roots {
+                dfives.retain(|m| r.contains(m));
+            }
             dfives
         } else {
-            let mut c = candidates(b, a);
-            if b.key(a) == self.root_key {
-                if let Some(r) = &self.opt.root_moves {
-                    c = r.iter().copied().filter(|&m| b.is_empty(m)).collect();
-                }
-            }
+            let mut c = match &roots {
+                Some(r) => r.iter().copied().filter(|&m| b.is_empty(m)).collect(),
+                None => candidates(b, a),
+            };
             if let Some(z) = zone {
                 // 関連領域の外に打っても VCF の探索木は変わらない → 脅しになりえない
                 let before = c.len();
