@@ -121,7 +121,7 @@ impl Default for SolveOptions {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10),
             verify: true,
-            epsilon: 0.25,
+            epsilon: 0.125,
             root_moves: None,
             heuristic: None,
             start_cap: None,
@@ -153,6 +153,8 @@ pub struct Stats {
     pub max_depth: u32,
     pub iterations: u32,
     pub zone_pruned: u64,
+    /// 相手に VCF があり、間に合わないので分類せずに除いた攻め手の数
+    pub counter_pruned: u64,
     pub line_fast: u64,
     pub sim_tries: u64,
     pub sim_success: u64,
@@ -290,8 +292,10 @@ enum Eval {
 
 /// 未分類候補の束を表す仮想の子の証明数。分類済みの脅しがこれより弱く見えたら次の束を分類する。
 const REST_PN: u32 = 16;
-/// 1回に分類する候補数。
-const BATCH: usize = 12;
+/// 1回に分類する候補数。脅しの分類(パス後の VCF)が VCF 節点の約半分を占めるので、少しずつ分類する。
+const BATCH: usize = 4;
+/// 攻め番で「相手に VCF があるか」を確かめる予算。切れたら候補を絞らないだけなので小さくてよい。
+const COUNTER_THREAT_BUDGET: u32 = 30;
 const DEFENCE_BATCH: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +322,8 @@ pub struct Solver {
     defence_retry: u32,
     threat_order_probe: bool,
     defer_counter: bool,
+    /// 相手に VCF があるとき、間に合わない攻め手を分類前に除く(VCT_NO_COUNTER_FILTER で無効, 比較用)
+    counter_filter: bool,
     reuse_defence_vcf: bool,
     /// AND節点の受けを退けた手順の一覧(四ノビ→止めの後の AND 節点へ引き継ぐ)。VCT_NO_ALT_INHERIT で無効
     alt_inherit: bool,
@@ -461,6 +467,7 @@ impl Solver {
                 .unwrap_or(0),
             threat_order_probe: std::env::var_os("VCT_THREAT_ORDER_PROBE").is_some(),
             defer_counter: std::env::var_os("VCT_NO_DEFER_COUNTER").is_none(),
+            counter_filter: std::env::var_os("VCT_NO_COUNTER_FILTER").is_none(),
             reuse_defence_vcf: std::env::var_os("VCT_NO_REUSE_DEFENCE_VCF").is_none(),
             extracted: Default::default(),
             alt_inherit: std::env::var_os("VCT_NO_ALT_INHERIT").is_none(),
@@ -806,6 +813,10 @@ impl Solver {
             }
             c
         };
+        let mut cands = cands;
+        if self.counter_filter && roots.is_none() && !b.has_five_point(d) {
+            self.drop_too_slow(b, &mut cands);
+        }
         self.stats.or_exp += 1;
         self.stats.or_cands += cands.len() as u64;
         // 静的な有望度で並べる(並べ替えのみ。除外はしない, §5.4.3)
@@ -932,6 +943,27 @@ impl Solver {
             }
         }
         Eval::Children(kids)
+    }
+
+    /// 相手に VCF があるとき、四でも受けでもない候補を分類の前に除く。
+    /// 相手の手順の影響範囲の外に打っても手順はそのまま通るので、その手は次の AND 節点で
+    /// 「攻めが遅い」と反証される。先に除いても証明・反証の結論は変わらない。
+    fn drop_too_slow(&mut self, b: &mut Board, cands: &mut Vec<usize>) {
+        let a = self.att;
+        let d = a.opp();
+        let n0 = self.vcf.nodes;
+        let r = self.vcf(b, d, COUNTER_THREAT_BUDGET);
+        self.stats.site_nodes[2] += self.vcf.nodes - n0;
+        let VcfResult::Found(line) = r else {
+            return;
+        };
+        let zone = line_influence_mut(b, d, &line);
+        let fours = b.four_bits(a);
+        let before = cands.len();
+        cands.retain(|&m| {
+            crate::vcf::zone_contains(&zone, m) || crate::vcf::zone_contains(&fours, m)
+        });
+        self.stats.counter_pruned += (before - cands.len()) as u64;
     }
 
     /// 未分類の候補を n 個分類して、脅しを子に加える。

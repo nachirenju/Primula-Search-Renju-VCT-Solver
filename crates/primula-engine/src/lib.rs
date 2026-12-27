@@ -587,6 +587,8 @@ pub fn solve_vct_portfolio(
     let complete: Mutex<Option<VctResult>> = Mutex::new(None);
     let last: Mutex<Option<VctResult>> = Mutex::new(None);
     let running = std::sync::atomic::AtomicUsize::new(set.len());
+    // 担当が終わったことを中止の見張りへ知らせる(見張りの眠りの残りを待たずに返すため)
+    let ended = (Mutex::new(()), std::sync::Condvar::new());
     let finish = |r: VctResult, s: Strategy| {
         let mut r = r;
         r.strategy = s.name();
@@ -620,16 +622,17 @@ pub fn solve_vct_portfolio(
     std::thread::scope(|sc| {
         // 利用者の中止を全探索へ伝える
         sc.spawn(|| {
+            let mut guard = ended.0.lock().unwrap();
             while running.load(Ordering::Relaxed) > 0 && !stop.load(Ordering::Relaxed) {
                 if cancel.load(Ordering::Relaxed) {
                     stop.store(true, Ordering::Relaxed);
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                guard = ended.1.wait_timeout(guard, Duration::from_millis(20)).unwrap().0;
             }
         });
         for &st in &set {
-            let (base, stop, finish, on_stage1, running) =
-                (&base, &stop, &finish, &on_stage1, &running);
+            let (base, stop, finish, on_stage1, running, ended) =
+                (&base, &stop, &finish, &on_stage1, &running, &ended);
             sc.spawn(move || {
                 let use_prune = base.prune || std::env::var_os("VCT_PRUNE").is_some();
                 match st {
@@ -753,6 +756,9 @@ pub fn solve_vct_portfolio(
                     }
                 }
                 running.fetch_sub(1, Ordering::Relaxed);
+                // 見張りが数を見てから眠るまでの間に知らせてしまわないよう、鍵を取ってから起こす
+                drop(ended.0.lock().unwrap());
+                ended.1.notify_all();
             });
         }
     });
