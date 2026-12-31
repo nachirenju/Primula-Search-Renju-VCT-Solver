@@ -18,6 +18,7 @@ pub mod threat;
 pub mod tss;
 pub mod tt;
 pub mod vcf;
+mod vcf_only;
 pub mod verify;
 
 pub use board::{Board, Color};
@@ -345,17 +346,15 @@ pub fn solve_vcf_timed(
     deadline: std::time::Instant,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (vcf::VcfResult, Vec<(Coord, Stone, Option<ThreatKind>)>) {
-    let mut b = Board::from_core(pos.board());
-    let mut v = vcf::Vcf::with_table(20);
-    v.set_limits(deadline, cancel.clone());
-    let r = v.search(&mut b, attacker.into(), u64::MAX);
+    let b = Board::from_core(pos.board());
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut v = vcf_only::VcfSearch::new(&b, attacker.into(), deadline, &cancel, threads);
+    let r = v.search();
     let mut best = match &r {
         vcf::VcfResult::Found(l) => l.clone(),
         _ => return (r, vec![]),
     };
-    let mut s = vcf::Vcf::with_table(16);
-    s.set_limits(deadline, cancel);
-    if let vcf::VcfResult::Found(l) = s.shortest(&mut b, attacker.into(), u64::MAX, best.attacker_moves()) {
+    if let vcf::VcfResult::Found(l) = v.shortest(best.attacker_moves()) {
         if l.attacker_moves() < best.attacker_moves() {
             best = l;
         }

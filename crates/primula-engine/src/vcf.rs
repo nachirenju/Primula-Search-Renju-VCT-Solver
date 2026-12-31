@@ -69,6 +69,19 @@ pub fn five_points_near(b: &Board, p: usize, c: Color, out: &mut Vec<usize>) {
     b.five_points_near(p, c, out);
 }
 
+/// 空点 m に色 c の四を打った後の、五の点(防御側が止める点)。盤には置かずに求める。
+/// m の前に c の五の点がないこと。このとき、置いてから `five_points_near` で求めた結果と同じ。
+#[inline]
+pub(crate) fn four_stops(b: &Board, m: usize, c: Color, out: &mut Vec<usize>) {
+    let mut dirs = 0u8;
+    for (d, f) in flags4(b, m, c).into_iter().enumerate() {
+        if f & FOUR != 0 {
+            dirs |= 1 << d;
+        }
+    }
+    b.five_points_if(m, c, dirs, out);
+}
+
 /// VCF不詰の局面の表(直接写像, 衝突したら上書き)。全消去しないので長い探索でも結果を失いにくい。
 pub struct NoVcfTable {
     /// [キー, 領域4語]。同じ項目のキーと領域を隣に置き、当たったときのキャッシュミスを1回にする
@@ -868,9 +881,22 @@ impl Vcf {
         let mut stops: Vec<usize> = Vec::new();
         let mut new_dfives: Vec<usize> = Vec::new();
         for &m in cands.iter() {
-            b.play(m, att);
             stops.clear();
-            five_points_near(b, m, att, &mut stops);
+            four_stops(b, m, att, &mut stops);
+            // attack() と同じく、置く前に失敗表を引く(節点数と予算の数え方も、置いてから当たる場合と同じ)
+            if def == Color::White && left >= 2 && stops.len() == 1 {
+                let child = key ^ Board::zobrist_stone(att, m) ^ Board::zobrist_stone(def, stops[0]);
+                if fail.get(&child).is_some_and(|&l| l as u32 >= left - 1) {
+                    if self.budget_left == 0 {
+                        self.aborted = true;
+                        return false;
+                    }
+                    self.budget_left -= 1;
+                    self.nodes += 1;
+                    continue;
+                }
+            }
+            b.play(m, att);
             let mut won = false;
             if stops.len() >= 2 {
                 *finish = Some(Finish::DoubleFour(stops.clone()));
